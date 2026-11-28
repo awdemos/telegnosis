@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "dir": "telegnosis-node",
+  "transmission": { "allow_send": false, "rate_limit_per_minute": 2, "max_frame_size": 128, "duty_cycle_pct": 5 },
+  "transports": {
+    "acoustic": { "kind": "serial", "port": "/dev/ttyACM0", "baud": 1200, "mtu": 128 }
+  },
+  "ai": { "enabled": false, "program": null, "allow_transmission": false }
+}

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "dir": "telegnosis-node",
+  "transmission": { "allow_send": false, "rate_limit_per_minute": 5, "max_frame_size": 512, "duty_cycle_pct": 0 },
+  "transports": {
+    "satellite": { "kind": "udp", "local": "127.0.0.1:30000", "peer": "127.0.0.1:30001", "mtu": 512 }
+  },
+  "ai": { "enabled": false, "program": null, "allow_transmission": false }
+}

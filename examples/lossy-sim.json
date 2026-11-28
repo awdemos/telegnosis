@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "dir": "telegnosis-node",
+  "transmission": { "allow_send": true, "rate_limit_per_minute": 3, "max_frame_size": 256, "duty_cycle_pct": 25 },
+  "transports": {
+    "lossy": { "kind": "lossy", "mtu": 256, "latency_ms": 250, "jitter_ms": 100, "loss_pct": 0.2, "duplicate_pct": 0.05, "corrupt_pct": 0.05, "reorder_pct": 0.1, "seed": 42 }
+  },
+  "ai": { "enabled": false, "program": null, "allow_transmission": false }
+}

@@ -1,0 +1,4 @@
+target/
+telegnosis-node/
+*.local.json
+.DS_Store

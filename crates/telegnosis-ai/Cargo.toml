@@ -1,0 +1,11 @@
+[package]
+name = "telegnosis-ai"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Local AI adapter interface (JSON-over-stdio, disabled by default)"
+
+[dependencies]
+telegnosis-core = { path = "../telegnosis-core" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
