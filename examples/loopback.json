@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "dir": "telegnosis-node",
+  "transmission": { "allow_send": false, "rate_limit_per_minute": 10, "max_frame_size": 256, "duty_cycle_pct": 0 },
+  "transports": {
+    "loopback": { "kind": "loopback", "mtu": 512 }
+  },
+  "ai": { "enabled": false, "program": null, "allow_transmission": false }
+}

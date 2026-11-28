@@ -1,0 +1,1149 @@
+//! telegnosis-cli: the operator-facing command-line application.
+//!
+//! Safety model:
+//! - transmission is OFF by default. The send subcommands refuse unless
+//!   `transmission.allow_send = true` is set in the config AND the user runs
+//!   the explicit send command.
+//! - AI adapters never hold the identity. AI-originated transmission is
+//!   disabled by default (`ai.allow_transmission`); operator explicitly
+//!   approves every message.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde::Deserialize;
+
+use telegnosis_ai::AiAdapter;
+use telegnosis_core::sampler::{Grid, SamplerKind};
+use telegnosis_core::seed::Seed;
+use telegnosis_core::synthesize::synthesize_weights;
+use telegnosis_node::{Node, PeerRef};
+use telegnosis_protocol::crypto::{fingerprint8, Identity};
+use telegnosis_protocol::payload::*;
+use telegnosis_protocol::{now_ms, validate_received, MessageType};
+use telegnosis_transport::{
+    loopback_pair, lossy_pair, LoopbackTransport, LossyConfig, LossySimulator, Transport,
+    UdpTransport,
+};
+
+// ---------------- config ----------------
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Config {
+    pub version: u32,
+    #[serde(default)]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub transmission: TransmissionCfg,
+    #[serde(default)]
+    pub transports: HashMap<String, TransportCfg>,
+    #[serde(default)]
+    pub ai: AiCfg,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct TransmissionCfg {
+    #[serde(default)]
+    pub allow_send: bool,
+    #[serde(default = "default_rate_limit")]
+    pub rate_limit_per_minute: u32,
+    #[serde(default = "default_max_frame")]
+    pub max_frame_size: usize,
+    #[serde(default)]
+    pub duty_cycle_pct: u32,
+}
+fn default_rate_limit() -> u32 {
+    10
+}
+fn default_max_frame() -> usize {
+    256
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct TransportCfg {
+    pub kind: String,
+    #[serde(default)]
+    pub local: Option<String>,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default = "default_mtu")]
+    pub mtu: usize,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub jitter_ms: Option<u64>,
+    #[serde(default)]
+    pub loss_pct: Option<f32>,
+    #[serde(default)]
+    pub duplicate_pct: Option<f32>,
+    #[serde(default)]
+    pub corrupt_pct: Option<f32>,
+    #[serde(default)]
+    pub reorder_pct: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub port: Option<String>,
+    #[serde(default)]
+    pub baud: Option<u32>,
+}
+fn default_mtu() -> usize {
+    256
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct AiCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub allow_transmission: bool,
+}
+
+fn dirs_config() -> PathBuf {
+    if let Ok(d) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(d);
+    }
+    dirs_home().join(".config")
+}
+fn dirs_home() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+impl Config {
+    pub fn path_default() -> PathBuf {
+        if let Ok(p) = std::env::var("TELEGNOSIS_LINK_CONFIG") {
+            return PathBuf::from(p);
+        }
+        let local = PathBuf::from("telegnosis-link.config.json");
+        if local.exists() {
+            return local;
+        }
+        dirs_config().join("telegnosis-link").join("config.json")
+    }
+
+    pub fn load(explicit: Option<&str>) -> Result<Self> {
+        let path = match explicit {
+            Some(p) => PathBuf::from(p),
+            None => Self::path_default(),
+        };
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("config not found at {}", path.display()))?;
+        let cfg: Config = serde_json::from_str(&text)
+            .with_context(|| format!("config parse error at {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    pub fn validated(&self) -> std::result::Result<(), Vec<String>> {
+        let mut errs = Vec::new();
+        if self.version != 1 {
+            errs.push(format!("version must be 1, got {}", self.version));
+        }
+        if self.transmission.allow_send && self.transmission.rate_limit_per_minute == 0 {
+            errs.push("transmission.rate_limit_per_minute must be > 0".into());
+        }
+        if self.transmission.max_frame_size == 0 || self.transmission.max_frame_size > 4096 {
+            errs.push("transmission.max_frame_size must be 1..=4096".into());
+        }
+        for (name, t) in &self.transports {
+            match t.kind.as_str() {
+                "loopback" | "lossy" => {}
+                "udp" => {
+                    if t.local.is_none() {
+                        errs.push(format!("transport {name}: missing local addr"));
+                    }
+                    if t.peer.is_none() {
+                        errs.push(format!("transport {name}: missing peer addr"));
+                    }
+                }
+                "serial" => {
+                    if t.port.is_none() {
+                        errs.push(format!("transport {name}: missing port"));
+                    }
+                }
+                other => errs.push(format!("transport {name}: unknown kind '{other}'")),
+            }
+        }
+        if self.ai.enabled && self.ai.program.is_none() {
+            errs.push("ai.program must be set when ai.enabled is true".into());
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs)
+        }
+    }
+}
+
+// ---------------- CLI definition ----------------
+
+#[derive(Parser, Clone, Debug)]
+#[command(
+    name = "telegnosis",
+    version,
+    about = "Telegnosis Link — offline, delay-tolerant compact messaging"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<String>,
+    #[arg(long, global = true)]
+    dir: Option<String>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum Commands {
+    Init,
+    KeysGenerate,
+    ConfigValidate {
+        path: Option<String>,
+    },
+    SeedGenerate,
+    SeedInspect {
+        #[arg(allow_hyphen_values = true)]
+        seed: String,
+    },
+    SeedSynthesize {
+        #[arg(allow_hyphen_values = true)]
+        seed: String,
+        #[arg(long, default_value = "rule-of-thirds")]
+        sampler: String,
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+    },
+    SendText {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value = "loopback")]
+        transport: String,
+        #[arg(required = true)]
+        message: Vec<String>,
+    },
+    SendSeed {
+        #[arg(long)]
+        to: String,
+        #[arg(long, default_value = "loopback")]
+        transport: String,
+        seed: String,
+        #[arg(long, default_value = "rule-of-thirds")]
+        sampler: String,
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+    },
+    Listen {
+        #[arg(long, default_value = "loopback")]
+        transport: String,
+        #[arg(long)]
+        once: bool,
+    },
+    PeersList,
+    MessagesList,
+    MessagesShow {
+        id: String,
+    },
+    SelfTest,
+    SimulateDemo,
+}
+
+// ---------------- helpers ----------------
+
+fn node_dir_from_config(cfg: &Config, cli_override: Option<&str>) -> PathBuf {
+    if let Some(d) = cli_override {
+        return PathBuf::from(d);
+    }
+    if let Some(d) = &cfg.dir {
+        return PathBuf::from(d);
+    }
+    PathBuf::from("telegnosis-node")
+}
+
+fn load_node(cfg: &Config, cli_override: Option<&str>) -> Result<Node> {
+    let dir = node_dir_from_config(cfg, cli_override);
+    if !Path::new(&dir).join("identity.secret").exists() {
+        bail!(
+            "no identity at {} — run `telegnosis init` first",
+            dir.display()
+        );
+    }
+    Ok(Node::open(&dir)?)
+}
+
+fn default_config() -> Config {
+    Config {
+        version: 1,
+        dir: None,
+        transmission: TransmissionCfg::default(),
+        transports: HashMap::new(),
+        ai: AiCfg::default(),
+    }
+}
+
+fn display_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    // Manual UTC rendering to avoid pulling chrono/zip.
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z",
+        year, month, day, h, m, s
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's algorithm (civil calendar from days since epoch)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+// ---------------- commands ----------------
+
+fn cmd_init(cli: &Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref()).unwrap_or_else(|_| default_config());
+    let dir = node_dir_from_config(&cfg, cli.dir.as_deref());
+    let node = Node::create(&dir)?;
+    println!("node created at {}", dir.display());
+    println!("  public key:  {}", hex::encode(node.identity().public));
+    println!("  fingerprint: {}", node.fingerprint_hex());
+    println!();
+    println!("Next: run `telegnosis peers list` to see known peers, `telegnosis listen --transport loopback` to watch.");
+    Ok(())
+}
+
+fn cmd_keys_generate(cli: &Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref()).unwrap_or_else(|_| default_config());
+    let dir = node_dir_from_config(&cfg, cli.dir.as_deref());
+    if Path::new(&dir).join("identity.secret").exists() {
+        bail!(
+            "identity already exists at {} — refusing to overwrite (rm it manually to rotate)",
+            dir.display()
+        );
+    }
+    let node = Node::create(&dir)?;
+    println!("identity generated at {}", dir.display());
+    println!("  public key:  {}", hex::encode(node.identity().public));
+    println!("  fingerprint: {}", node.fingerprint_hex());
+    println!();
+    println!(
+        "WARNING: identity.secret is the only copy of this key. Back it up and keep it private."
+    );
+    Ok(())
+}
+
+fn cmd_config_validate(cli: &Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref()).context("config load failed")?;
+    match cfg.validated() {
+        Ok(()) => {
+            println!(
+                "OK — valid config (version {}, {} transport(s), send={})",
+                cfg.version,
+                cfg.transports.len(),
+                cfg.transmission.allow_send
+            );
+            if !cfg.transmission.allow_send {
+                println!("NOTE: transmission disabled (transmission.allow_send=false). `telegnosis send ...` will refuse.");
+            }
+            Ok(())
+        }
+        Err(errs) => {
+            for e in &errs {
+                println!("  ERROR: {e}");
+            }
+            bail!("config invalid — {} error(s)", errs.len());
+        }
+    }
+}
+
+fn parse_seed_arg(s: &str) -> Result<Seed> {
+    let s = s.trim();
+    if s.len() == 48 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        let bytes = hex::decode(s)?;
+        let mut arr = [0u8; 24];
+        arr.copy_from_slice(&bytes);
+        return Ok(Seed::from_bytes(arr)?);
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+        if let Some(cx) = v.get("cx").and_then(|x| x.as_f64()) {
+            let cy = v
+                .get("cy")
+                .and_then(|x| x.as_f64())
+                .context("missing numeric cy")?;
+            let level = v
+                .get("level")
+                .and_then(|x| x.as_f64())
+                .context("missing numeric level")?;
+            return Ok(Seed::new(cx, cy, level)?);
+        }
+    }
+    Ok(Seed::from_compact_string(s)?)
+}
+
+fn cmd_seed_generate() -> Result<()> {
+    let cx = rand::random::<f64>() * 0.9 - 0.45;
+    let cy = rand::random::<f64>() * 0.2 - 0.1;
+    let level = 0.2 + rand::random::<f64>() * 1.8;
+    let s = Seed::new(cx, cy, level)?;
+    println!("seed:    {}", s.to_compact_string());
+    println!("bytes:   {}", hex::encode(s.to_bytes()));
+    println!("cx:      {}", s.cx);
+    println!("cy:      {}", s.cy);
+    println!("level:   {}", s.level);
+    Ok(())
+}
+
+fn cmd_seed_inspect(seed_str: &str) -> Result<()> {
+    let seed = parse_seed_arg(seed_str)?;
+    println!("cx:      {:.9}", seed.cx);
+    println!("cy:      {:.9}", seed.cy);
+    println!("level:   {:.9}", seed.level);
+    println!("bytes:   {}", hex::encode(seed.to_bytes()));
+    println!("compact: {}", seed.to_compact_string());
+    Ok(())
+}
+
+fn cmd_seed_synthesize(seed_str: &str, sampler_str: &str, count: usize) -> Result<()> {
+    let seed = parse_seed_arg(seed_str)?;
+    let kind = SamplerKind::from_str_opt(sampler_str)
+        .ok_or_else(|| anyhow::anyhow!("unknown sampler '{sampler_str}' (expected cartesian-grid, rule-of-thirds, vogel-spiral, harmonic-tripod)"))?;
+    let g = Grid::new(kind, count);
+    let stats = synthesize_weights(&seed, &g);
+    let max_w = stats.weights.iter().cloned().fold(0.0f64, f64::max);
+    println!("seed:     {}", seed.to_compact_string());
+    println!("sampler:  {} (count={})", kind.as_str(), stats.count);
+    println!("max weight: {:.4}", max_w);
+    println!(
+        "quantized: {} bytes ({} sample points)",
+        stats.quantized.len(),
+        stats.count
+    );
+    println!(
+        "digest:   {:016x} (fnv1a_64, 64-bit; not cryptographic)",
+        stats.digest
+    );
+    Ok(())
+}
+
+/// The single place send commands check transmission gating.
+fn require_transmission(cfg: &Config) -> Result<()> {
+    if !cfg.transmission.allow_send {
+        bail!(
+            "transmission disabled in config (transmission.allow_send=false). Set it true to send."
+        );
+    }
+    Ok(())
+}
+
+async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
+    let t = cfg.transports.get(which).ok_or_else(|| {
+        anyhow::anyhow!(
+            "transport '{which}' not found in config (known: {})",
+            cfg.transports
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    match t.kind.as_str() {
+        "loopback" => {
+            let (a, _b) = loopback_pair("cli-local", "cli-peer");
+            Ok(TransportKind::Loopback(a))
+        }
+        "lossy" => {
+            let mut config = LossyConfig::mild();
+            if let Some(v) = t.latency_ms { config.latency_ms = v; }
+            if let Some(v) = t.jitter_ms { config.jitter_ms = v; }
+            if let Some(v) = t.loss_pct { config.loss_pct = v; }
+            if let Some(v) = t.duplicate_pct { config.duplicate_pct = v; }
+            if let Some(v) = t.corrupt_pct { config.corrupt_pct = v; }
+            if let Some(v) = t.reorder_pct { config.reorder_pct = v; }
+            config.mtu = t.mtu.max(1);
+            if let Some(v) = t.seed { config.seed = v; }
+            let (a, _b) = lossy_pair("cli-local", "cli-peer", config);
+            Ok(TransportKind::Lossy(a))
+        }
+        "udp" => {
+            let local: std::net::SocketAddr = t.local.as_deref().context("missing local addr")?.parse()?;
+            let peer: std::net::SocketAddr = t.peer.as_deref().context("missing peer addr")?.parse()?;
+            let tr = UdpTransport::bind("cli-udp", local, peer, t.mtu.max(1)).await?;
+            Ok(TransportKind::Udp(tr))
+        }
+        "serial" => bail!("serial transport needs the optional `serial` feature; see docs/hardware.md (no real hardware can be opened from this binary)"),
+        other => bail!("unknown transport kind: {other}"),
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+/// Three transport arms; boxing would add indirection for a one-off wrapper.
+enum TransportKind {
+    Loopback(LoopbackTransport),
+    Lossy(LossySimulator),
+    Udp(UdpTransport),
+}
+
+impl Transport for TransportKind {
+    fn info(&self) -> telegnosis_transport::TransportInfo {
+        match self {
+            Self::Loopback(t) => t.info(),
+            Self::Lossy(t) => t.info(),
+            Self::Udp(t) => t.info(),
+        }
+    }
+    fn status(&self) -> telegnosis_transport::LinkStatus {
+        match self {
+            Self::Loopback(t) => t.status(),
+            Self::Lossy(t) => t.status(),
+            Self::Udp(t) => t.status(),
+        }
+    }
+    async fn mtu(&self) -> usize {
+        match self {
+            Self::Loopback(t) => t.mtu().await,
+            Self::Lossy(t) => t.mtu().await,
+            Self::Udp(t) => t.mtu().await,
+        }
+    }
+    async fn send(&mut self, frame: &[u8]) -> Result<(), telegnosis_transport::TransportError> {
+        match self {
+            Self::Loopback(t) => t.send(frame).await,
+            Self::Lossy(t) => t.send(frame).await,
+            Self::Udp(t) => t.send(frame).await,
+        }
+    }
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, telegnosis_transport::TransportError> {
+        match self {
+            Self::Loopback(t) => t.recv().await,
+            Self::Lossy(t) => t.recv().await,
+            Self::Udp(t) => t.recv().await,
+        }
+    }
+}
+
+async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    require_transmission(&cfg)?;
+    let text = msg.join(" ");
+    let mut t = open_transport(&cfg, transport_name).await?;
+    let mut node = load_node(&cfg, cli.dir.as_deref())?;
+    node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
+    let dest_ref =
+        PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
+    let result = node.send_text(&mut t, &dest_ref, &text).await?;
+    println!("transport: {}", render_transport_name(transport_name));
+    println!("msg_id:    {}", result.msg_id_hex);
+    println!("session:   {}", result.session_id_hex);
+    println!("copies:    {}", result.sent_copies);
+    if let Some(err) = result.error {
+        println!("queued for retry: {err}");
+    }
+    Ok(())
+}
+
+async fn cmd_send_seed(
+    cli: &Cli,
+    to: &str,
+    transport_name: &str,
+    seed_str: &str,
+    sampler_str: &str,
+    count: usize,
+) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    require_transmission(&cfg)?;
+    let seed = parse_seed_arg(seed_str)?;
+    let kind = SamplerKind::from_str_opt(sampler_str)
+        .ok_or_else(|| anyhow::anyhow!("unknown sampler '{sampler_str}'"))?;
+    let mut t = open_transport(&cfg, transport_name).await?;
+    let mut node = load_node(&cfg, cli.dir.as_deref())?;
+    node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
+    let dest_ref =
+        PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
+    let result = node
+        .send_seed(&mut t, &dest_ref, &seed, kind, count as u32)
+        .await?;
+    println!("transport: {}", render_transport_name(transport_name));
+    println!("seed:      {}", seed.to_compact_string());
+    println!("msg_id:    {}", result.msg_id_hex);
+    println!("session:   {}", result.session_id_hex);
+    println!("copies:    {}", result.sent_copies);
+    if let Some(err) = result.error {
+        println!("queued for retry: {err}");
+    }
+    Ok(())
+}
+
+async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    let mut t = open_transport(&cfg, transport_name).await?;
+    let mut node = load_node(&cfg, cli.dir.as_deref())?;
+
+    // AI adapter (disabled by default).
+    let mut ai: Option<telegnosis_ai::StdioAiAdapter> = None;
+    if cfg.ai.enabled {
+        if let Some(program) = &cfg.ai.program {
+            ai = Some(telegnosis_ai::StdioAiAdapter::new(program, vec![]));
+            println!("AI: enabled ({})", program);
+        } else {
+            println!("AI: enabled but no program set — ignoring");
+        }
+    }
+
+    println!(
+        "listening on '{}' (ctrl-c to quit)",
+        render_transport_name(transport_name)
+    );
+    println!(
+        "state dir: {}",
+        node_dir_from_config(&cfg, cli.dir.as_deref()).display()
+    );
+    loop {
+        let frame = match t.recv().await {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                println!("(link closed)");
+                break;
+            }
+            Err(e) => {
+                println!("(recv error: {e})");
+                if once {
+                    break;
+                } else {
+                    continue;
+                }
+            }
+        };
+        // validate + persist
+        if let Err(e) = node.record_inbound(frame.clone()) {
+            println!("(rejected: {e})");
+            continue;
+        }
+        print_message(&frame)?;
+        // AI decision (no auto-transmission; drafts only)
+        if let Some(adapter) = ai.as_mut() {
+            let (header, payload) = validate_received(&frame, now_ms(), None)?;
+            let sender_fp = hex::encode(fingerprint8(&header.sender));
+            let inbound = telegnosis_ai::AiInbound {
+                msg_id_hex: hex::encode(header.msg_id),
+                msg_type: header.msg_type.to_u8(),
+                sender_fingerprint_hex: sender_fp,
+                text: if header.msg_type == MessageType::Text {
+                    parse_text(&payload).ok()
+                } else {
+                    None
+                },
+                seed: if header.msg_type == MessageType::SeedAnnouncement {
+                    parse_seed_announcement(&payload).ok().map(|ann| ann.seed)
+                } else {
+                    None
+                },
+                seed_sampler: if header.msg_type == MessageType::SeedAnnouncement {
+                    parse_seed_announcement(&payload).ok().map(|a| a.sampler)
+                } else {
+                    None
+                },
+                readout_available: header.msg_type == MessageType::Readout,
+            };
+            match adapter.on_message(&inbound) {
+                Ok(decision) => match decision.kind {
+                    telegnosis_ai::AiDecisionKind::ReplyDraft => {
+                        println!(
+                            "AI (draft — NOT sent): {}",
+                            decision.text.unwrap_or_default()
+                        );
+                    }
+                    telegnosis_ai::AiDecisionKind::ReconstructSeed => {
+                        println!("AI: wants to reconstruct the seed (seed announcement observed)");
+                    }
+                    telegnosis_ai::AiDecisionKind::Escalate => println!("AI: escalation requested"),
+                    telegnosis_ai::AiDecisionKind::Ignore => {}
+                    telegnosis_ai::AiDecisionKind::AnnounceSeed => {
+                        println!("AI: asked to announce seed — transmission disabled by default");
+                    }
+                },
+                Err(e) => println!("AI error: {e}"),
+            }
+        }
+        if once {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn print_message(bytes: &[u8]) -> Result<()> {
+    let (header, payload) = validate_received(bytes, now_ms(), None)?;
+    println!("---");
+    println!("type:    {}", header.msg_type);
+    println!("sender:  {}", hex::encode(fingerprint8(&header.sender)));
+    println!("msg_id:  {}", hex::encode(header.msg_id));
+    println!("created: {}", display_time(header.created_ms));
+    match header.msg_type {
+        MessageType::Text => println!("text:    {}", parse_text(&payload)?),
+        MessageType::SeedAnnouncement => {
+            let ann = parse_seed_announcement(&payload)?;
+            let seed = ann.seed;
+            println!("seed:    {}", seed.to_compact_string());
+            println!("sampler: {} count={}", ann.sampler.as_str(), ann.count);
+        }
+        MessageType::Capability | MessageType::Beacon => {
+            if let Ok(b) = parse_beacon(&payload) {
+                println!(
+                    "beacon:  version={} test_digest={:016x}",
+                    b.version, b.test_digest
+                );
+            }
+        }
+        MessageType::Ack => {
+            let (id, status) = parse_ack(&payload)?;
+            println!("ack:     {} status={}", hex::encode(id), status);
+        }
+        MessageType::Error => {
+            let (code, body) = parse_error(&payload)?;
+            println!("error:   code={} body={}", code, body);
+        }
+        MessageType::Readout => {
+            if let Ok(r) = parse_readout(&payload) {
+                println!(
+                    "readout: sampler={} seed={} ({} bytes)",
+                    r.sampler.as_str(),
+                    r.seed.to_compact_string(),
+                    r.quantized.len()
+                );
+            }
+        }
+        MessageType::AiRequest | MessageType::AiResponse => {
+            if let Ok(text) = parse_ai_payload(&payload) {
+                println!("ai:      {}", text);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_peers_list(cli: &Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    let node = load_node(&cfg, cli.dir.as_deref())?;
+    if node.peers.is_empty() {
+        println!("(no peers known)");
+        return Ok(());
+    }
+    println!(
+        "{:<18}  {:<18}  {:<26}  beacons",
+        "fingerprint", "name", "last seen"
+    );
+    for p in &node.peers {
+        println!(
+            "{:<18}  {:<18}  {:<26}  {}",
+            p.fingerprint_hex,
+            p.name.as_deref().unwrap_or("-"),
+            display_time(p.last_seen_ms),
+            p.beacon_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_messages_list(cli: &Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    let node = load_node(&cfg, cli.dir.as_deref())?;
+    if node.inbox.is_empty() {
+        println!("(inbox empty)");
+        return Ok(());
+    }
+    println!("{:<18}  {:<28}  {:<18}", "msg_id", "type", "received");
+    for e in &node.inbox {
+        let bytes = match hex::decode(&e.envelope_hex) {
+            Ok(b) => b,
+            Err(_) => {
+                println!("(skipping undecodable inbox entry)");
+                continue;
+            }
+        };
+        let (type_str, msg_id) = match validate_received(&bytes, now_ms(), None) {
+            Ok((h, _)) => (h.msg_type.to_string(), hex::encode(h.msg_id)),
+            Err(_) => match telegnosis_protocol::decode_envelope(&bytes) {
+                Ok(env) => (
+                    env.header.msg_type.to_string(),
+                    hex::encode(env.header.msg_id),
+                ),
+                Err(_) => {
+                    println!("(skipping undecodable inbox entry)");
+                    continue;
+                }
+            },
+        };
+        println!(
+            "{:<18}  {:<28}  {:<18}",
+            msg_id,
+            type_str,
+            display_time(e.received_ms)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_messages_show(cli: &Cli, id: &str) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    let node = load_node(&cfg, cli.dir.as_deref())?;
+    let target = id.to_lowercase();
+    for e in &node.inbox {
+        let bytes = hex::decode(&e.envelope_hex)?;
+        let (h, _) = validate_received(&bytes, now_ms(), None)?;
+        if hex::encode(h.msg_id) == target {
+            print_message(&bytes)?;
+            return Ok(());
+        }
+    }
+    bail!("message not found: {id}")
+}
+
+async fn cmd_self_test() -> Result<()> {
+    println!("=== Telegnosis Link self-test ===");
+    let mut pass = 0usize;
+    let mut fail = 0usize;
+    macro_rules! check {
+        ($name:expr, $ok:expr, $detail:expr) => {{
+            if $ok {
+                println!("  PASS  {} — {}", $name, $detail);
+                pass += 1;
+            } else {
+                println!("  FAIL  {} — {}", $name, $detail);
+                fail += 1;
+            }
+        }};
+    }
+
+    let seed = Seed::new(0.285, 0.01, 1.0)?;
+    let bytes = seed.to_bytes();
+    check!(
+        "seed serialization",
+        bytes.len() == 24 && Seed::from_bytes(bytes).unwrap() == seed,
+        "24 bytes round-trip"
+    );
+
+    let g = Grid::new(SamplerKind::VogelSpiral, 16);
+    let a = synthesize_weights(&seed, &g);
+    let b = synthesize_weights(&seed, &g);
+    check!(
+        "sampler determinism",
+        a.weights == b.weights && a.quantized == b.quantized,
+        "digest stable"
+    );
+
+    let c = synthesize_weights(&seed, &Grid::new(SamplerKind::RuleOfThirds, 1));
+    check!(
+        "digest independence",
+        c.digest == synthesize_weights(&seed, &Grid::new(SamplerKind::RuleOfThirds, 1)).digest,
+        "rule-of-thirds digest stable"
+    );
+
+    let id = Identity::generate();
+    let msg = telegnosis_protocol::build_message(
+        MessageType::Text,
+        b"hello".to_vec(),
+        &id,
+        None,
+        0,
+        60_000,
+        1,
+        now_ms(),
+    )?;
+    let wire = msg.to_wire_bytes();
+    let v = validate_received(&wire, now_ms(), None);
+    check!(
+        "protocol round trip",
+        v.is_ok(),
+        "signed envelope validates"
+    );
+
+    let ann_payload = build_seed_payload(&seed, SamplerKind::VogelSpiral, 16);
+    let msg2 = telegnosis_protocol::build_message(
+        MessageType::SeedAnnouncement,
+        ann_payload,
+        &id,
+        None,
+        0,
+        60_000,
+        2,
+        now_ms(),
+    )?;
+    let v2 = validate_received(&msg2.to_wire_bytes(), now_ms(), None)?;
+    let ann = parse_seed_announcement(&v2.1)?;
+    let ann_seed = ann.seed;
+    check!(
+        "seed announcement travels",
+        ann_seed == seed,
+        "sender/receiver agree on seed"
+    );
+
+    let loopback_ok = {
+        let (mut a, mut b) = loopback_pair("self-test", "self-test");
+        a.send(b"ping").await.unwrap();
+        let frame = b.recv().await.unwrap().unwrap();
+        frame == b"ping"
+    };
+    check!("loopback transport", loopback_ok, "frame delivered");
+
+    let mut wire_bad = msg.to_wire_bytes();
+    wire_bad.pop();
+    let rejected = validate_received(&wire_bad, now_ms(), None).is_err();
+    check!(
+        "corrupt envelope rejected",
+        rejected,
+        "truncated envelope rejected"
+    );
+
+    println!("=== self-test: {pass} passed, {fail} failed ===");
+    if fail > 0 {
+        bail!("self-test failed");
+    }
+    Ok(())
+}
+
+fn tempfile_dir(prefix: &str) -> Result<PathBuf> {
+    let tmp = std::env::temp_dir().join(format!("fl-demo-{}-{}", prefix, std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    Ok(tmp)
+}
+
+async fn cmd_simulate_demo() -> Result<()> {
+    println!("=== Telegnosis Link simulate demo — two independent nodes over loopback ===\n");
+    let dir_a = tempfile_dir("a")?;
+    let dir_b = tempfile_dir("b")?;
+    println!("state A: {:?}", dir_a);
+    println!("state B: {:?}\n", dir_b);
+
+    let mut node_a = Node::create(&dir_a)?;
+    let mut node_b = Node::create(&dir_b)?;
+    node_b.upsert_peer(node_a.identity().public, Some("node-a".into()))?;
+    node_a.upsert_peer(node_b.identity().public, Some("node-b".into()))?;
+
+    println!("A fingerprint: {}", node_a.fingerprint_hex());
+    println!("B fingerprint: {}\n", node_b.fingerprint_hex());
+
+    let (mut tr_a, mut tr_b) = loopback_pair("demo-a", "demo-b");
+
+    // A → B: text
+    let to_b = PeerRef::PublicKey(node_b.identity().public);
+    let text_outcome = node_a
+        .send_text(
+            &mut tr_a,
+            &to_b,
+            "hello from demo node A — Telegnosis Link is live",
+        )
+        .await?;
+    println!(
+        "A→B text: msg_id={} sent_copies={}",
+        text_outcome.msg_id_hex, text_outcome.sent_copies
+    );
+
+    let received = tr_b.recv().await.unwrap().unwrap();
+    let (header, payload) = validate_received(&received, now_ms(), None)?;
+    let text = parse_text(&payload)?;
+    println!(
+        "B received: type={} sender={} text={:?}",
+        header.msg_type,
+        hex::encode(fingerprint8(&header.sender)),
+        text
+    );
+
+    let mut ok = true;
+    if text != "hello from demo node A — Telegnosis Link is live" {
+        println!("FAIL: text mismatch");
+        ok = false;
+    }
+
+    // A → B: seed announcement
+    let seed = Seed::new(0.285, 0.01, 1.0)?;
+    let sampler = SamplerKind::RuleOfThirds;
+    let sent_seed = node_a
+        .send_seed(&mut tr_a, &to_b, &seed, sampler, 1u32)
+        .await?;
+    println!(
+        "A→B seed: msg_id={} sent_copies={}",
+        sent_seed.msg_id_hex, sent_seed.sent_copies
+    );
+
+    let received_seed = tr_b.recv().await.unwrap().unwrap();
+    let (header2, payload2) = validate_received(&received_seed, now_ms(), None)?;
+    let ann = parse_seed_announcement(&payload2)?;
+    let seed_b = ann.seed;
+    let stats_a = synthesize_weights(&seed, &Grid::new(ann.sampler, 1));
+    let stats_b = synthesize_weights(&seed_b, &Grid::new(ann.sampler, 1));
+    println!(
+        "B received: type={} sender={}",
+        header2.msg_type,
+        hex::encode(fingerprint8(&header2.sender))
+    );
+    println!(
+        "  seed:      {} (sampler {})",
+        seed_b.to_compact_string(),
+        ann.sampler.as_str()
+    );
+    println!(
+        "  digest A={:016x}  digest B={:016x}",
+        stats_a.digest, stats_b.digest
+    );
+    if stats_a.digest != stats_b.digest {
+        println!("FAIL: digest mismatch");
+        ok = false;
+    }
+
+    // B → A: acknowledge (respond with an ACK)
+    let ack_payload = build_ack_payload(header.msg_id, 0);
+    let ack_wire = telegnosis_protocol::build_message(
+        MessageType::Ack,
+        ack_payload,
+        node_b.identity(),
+        Some(node_a.identity().public),
+        0,
+        60_000,
+        1,
+        now_ms(),
+    )?
+    .to_wire_bytes();
+    tr_b.send(&ack_wire).await.unwrap();
+    let received_ack = tr_a.recv().await.unwrap().unwrap();
+    let (h3, p3) = validate_received(&received_ack, now_ms(), None)?;
+    let (acked_id, status) = parse_ack(&p3)?;
+    println!(
+        "A received: type={} acks msg={} status={}",
+        h3.msg_type,
+        hex::encode(acked_id),
+        status
+    );
+    if hex::encode(acked_id) != text_outcome.msg_id_hex {
+        println!("FAIL: ack id mismatch");
+        ok = false;
+    }
+
+    // Lossy demo (cosmetic): report delivery
+    println!("\n--- lossy link demo (harsh profile, 40% loss) ---");
+    let mut recovered = false;
+    for attempt in 1..=5 {
+        let mut cfg = LossyConfig::harsh();
+        cfg.mtu = 512; // let the raw demo text fit; loss/corruption still apply
+        let (mut la, mut lb) = lossy_pair("lossy-a", "lossy-b", cfg);
+        let id = Identity::generate();
+        let payload = build_text_payload("retry me");
+        let msg = telegnosis_protocol::build_message(
+            MessageType::Text,
+            payload,
+            &id,
+            Some([0u8; 32]),
+            0,
+            60_000,
+            1,
+            now_ms(),
+        )?;
+        let wire = msg.to_wire_bytes();
+        la.send(&wire).await.unwrap();
+        let mut got = false;
+        for _ in 0..30 {
+            if let Ok(Ok(Some(f))) =
+                tokio::time::timeout(std::time::Duration::from_millis(50), lb.recv()).await
+            {
+                if validate_received(&f, now_ms(), None).is_ok() {
+                    got = true;
+                    break;
+                }
+            }
+        }
+        if got {
+            recovered = true;
+            println!("  attempt {}: delivered", attempt);
+            break;
+        }
+        println!("  attempt {}: no delivery (loss)", attempt);
+    }
+    if !recovered {
+        println!("  note: no delivery in 5 attempts (expected on a harsh profile); this is FEC/retry's job, not the raw link's");
+    }
+
+    println!();
+    if ok {
+        println!("=== demo PASS ===");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        Ok(())
+    } else {
+        println!("=== demo FAIL ===");
+        bail!("demo failed");
+    }
+}
+
+fn render_transport_name(name: &str) -> &'static str {
+    match name {
+        "loopback" => "loopback (in-process)",
+        "lossy" => "lossy (simulated)",
+        "udp" => "udp (network)",
+        "serial" => "serial (hardware)",
+        _ => "unknown",
+    }
+}
+
+// ---------------- main ----------------
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter("info")
+        .try_init()
+        .ok();
+    let cli = Cli::parse();
+    match &cli.command {
+        Commands::Init => cmd_init(&cli),
+        Commands::KeysGenerate => cmd_keys_generate(&cli),
+        Commands::ConfigValidate { path } => {
+            let mut cli_for = cli.clone();
+            if let Some(p) = path {
+                cli_for.config = Some(p.clone());
+            }
+            cmd_config_validate(&cli_for)
+        }
+        Commands::SeedGenerate => cmd_seed_generate(),
+        Commands::SeedInspect { seed } => cmd_seed_inspect(seed),
+        Commands::SeedSynthesize {
+            seed,
+            sampler,
+            count,
+        } => cmd_seed_synthesize(seed, sampler, *count),
+        Commands::SendText {
+            to,
+            transport,
+            message,
+        } => cmd_send_text(&cli, to, transport, message).await,
+        Commands::SendSeed {
+            to,
+            transport,
+            seed,
+            sampler,
+            count,
+        } => cmd_send_seed(&cli, to, transport, seed, sampler, *count).await,
+        Commands::Listen { transport, once } => cmd_listen(&cli, transport, *once).await,
+        Commands::PeersList => cmd_peers_list(&cli),
+        Commands::MessagesList => cmd_messages_list(&cli),
+        Commands::MessagesShow { id } => cmd_messages_show(&cli, id),
+        Commands::SelfTest => cmd_self_test().await,
+        Commands::SimulateDemo => cmd_simulate_demo().await,
+    }
+}

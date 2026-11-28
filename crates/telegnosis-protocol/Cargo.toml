@@ -1,0 +1,17 @@
+[package]
+name = "telegnosis-protocol"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Versioned, canonical, bounded binary wire protocol for Telegnosis Link"
+
+[dependencies]
+telegnosis-core = { path = "../telegnosis-core" }
+thiserror = { workspace = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core"] }
+x25519-dalek = { version = "2", default-features = false, features = ["alloc", "static_secrets", "getrandom"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+crc32fast = { version = "1", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
