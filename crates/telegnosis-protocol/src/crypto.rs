@@ -11,7 +11,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
-use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
+use x25519_dalek::{
+    PublicKey as XPublicKey, SharedSecret as XSharedSecret, StaticSecret as XStaticSecret,
+};
 
 use crate::error::ProtocolError;
 
@@ -85,6 +87,22 @@ pub fn fingerprint8(public: &[u8; 32]) -> [u8; 8] {
 pub const ENCRYPT_MAGIC: u8 = 0xE1;
 pub const ENCRYPTED_HEADER_LEN: usize = 1 + 32 + 12; // magic + ephemeral pubkey + nonce
 
+/// Reject X25519 outputs that collapse to zero: that is the shared secret
+/// produced by low-order (small-subgroup) peer keys, and it makes the
+/// derived key predictable to an attacker who chose the key. Cheap defense
+/// against the small-subgroup attack; full mitigation would require
+/// validating the peer point itself, which x25519-dalek does not expose.
+fn ensure_shared_secret_is_not_low_order(
+    shared: &XSharedSecret,
+) -> Result<(), ProtocolError> {
+    if shared.as_bytes() == &[0u8; 32] {
+        return Err(ProtocolError::Crypto(
+            "X25519 shared secret is all zero — low-order peer key rejected".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Encrypt a payload to a peer's static X25519 public key.
 /// Output: ENCRYPT_MAGIC || ephemeral_pub(32) || nonce(12) || ciphertext+tag.
 pub fn encrypt_payload(peer_public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
@@ -92,6 +110,7 @@ pub fn encrypt_payload(peer_public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>
     let ephemeral_pub = XPublicKey::from(&ephemeral);
     let peer = XPublicKey::from(*peer_public);
     let shared = ephemeral.diffie_hellman(&peer);
+    ensure_shared_secret_is_not_low_order(&shared)?;
 
     let hk = Hkdf::<Sha256>::new(Some(&ephemeral_pub.to_bytes()), shared.as_bytes());
     let mut key_material = [0u8; 32];
@@ -145,6 +164,9 @@ pub fn decrypt_payload(
 
     let self_secret = XStaticSecret::from(*self_secret);
     let shared = self_secret.diffie_hellman(&ephemeral_pub);
+    // The ephemeral key here came from an untrusted ciphertext — a
+    // low-order choice would make the AEAD key derivable by the sender.
+    ensure_shared_secret_is_not_low_order(&shared)?;
 
     let hk = Hkdf::<Sha256>::new(Some(&ephemeral_pub.to_bytes()), shared.as_bytes());
     let mut key_material = [0u8; 32];
@@ -189,5 +211,30 @@ mod tests {
         let ct = encrypt_payload(peer_pub.as_bytes(), plaintext).unwrap();
         let dc = decrypt_payload(peer_secret.as_bytes(), &ct).unwrap();
         assert_eq!(dc, plaintext);
+    }
+
+    #[test]
+    fn low_order_peer_key_is_rejected_on_encrypt() {
+        // All-zero (identity) X25519 point collapses the shared secret.
+        let err = encrypt_payload(&[0u8; 32], b"x").unwrap_err();
+        assert!(
+            matches!(&err, ProtocolError::Crypto(m) if m.contains("low-order")),
+            "expected low-order rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn low_order_ephemeral_key_is_rejected_on_decrypt() {
+        // Attacker-chosen low-order ephemeral key in an untrusted message.
+        let mut bogus = vec![ENCRYPT_MAGIC];
+        bogus.extend_from_slice(&[0u8; 32]); // low-order ephemeral pub
+        bogus.extend_from_slice(&[0u8; 12]); // nonce
+        bogus.extend_from_slice(b"whatever");
+        let secret = XStaticSecret::random_from_rng(OsRng);
+        let err = decrypt_payload(secret.as_bytes(), &bogus).unwrap_err();
+        assert!(
+            matches!(&err, ProtocolError::Crypto(m) if m.contains("low-order")),
+            "expected low-order rejection, got {err:?}"
+        );
     }
 }

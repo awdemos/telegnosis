@@ -46,6 +46,12 @@ telegnosis-ai         — adapter interface for local AI processes (stdio, JSON 
 telegnosis-cli        — operator-facing command-line application
 ```
 
+> **Repository status (2026-12):** `telegnosis-node` and `telegnosis-cli` are
+> described above but not committed to this repository yet — the workspace
+> builds and tests the four crates that are present. The node-crate behaviors
+> (replay persistence, 0600 identity files, receive authz, rate limiting) are
+> design goals until that crate lands; do not treat them as shipped.
+
 ## Quickstart
 
 ```
