@@ -36,7 +36,7 @@ z_{n+1} = z_n² + c      where c = (cx, cy)
 ```
 
 up to a bounded iteration count (`MAX_ITERATIONS = 64`). Weight = `exit_count / 64` ∈ [0, 1].
-Quantized INT8: `round(weight * 255)`. Digest: FNV-1a 64-bit over `quantized || seed_bytes || sampler_u8`.
+Quantized INT8: `round(weight * 255)`. Digest: FNV-1a 64-bit over `seed_bytes (24 bytes) || sampler_digest_id u8 || quantized`, where `sampler_digest_id` is the pinned `#[repr(u8)]` enum discriminant (`CartesianGrid=0`, `RuleOfThirds=1`, `VogelSpiral=2`, `HarmonicTripod=3`), NOT the 1..=4 wire sampler ID.
 
 Per-platform floating-point semantics: same code, IEEE-754 double precision. This project does **not** guarantee bit-identical digests across architectures or compilers. Seeds are exchanged as 24 bytes and digests are used for self-verification, not as a cross-platform contract.
 
@@ -73,17 +73,18 @@ Total envelope = 186 + payload_len bytes, ≤ MAX_ENVELOPE_LEN = 8192 bytes.
 Flags:
 - 0x01 ACK_REQUESTED — receiver SHOULD ack
 - 0x02 FRAGMENT — this frame is a fragment of a larger message
-- 0x04 RETRANSMIT — retransmission of a previously-sent message
+- 0x04 RETRANSMIT — retransmission of a previously-sent message (reserved flag; node retransmissions resend original signed frames)
+- 0x08 ENCRYPTED — payload is an `encrypt_with_identity` ciphertext envelope
 
 ## 4. Message types
 
 | Type | u8   | Payload |
 |------|------|---------|
-| Beacon | 0x01 | version, sampler_bitmask, fingerprint8, capabilities u16, test_digest u64 |
+| Beacon | 0x01 | exactly 23 bytes: version, sampler_bitmask u32, fingerprint8, capabilities u16, test_digest u64 |
 | Capability | 0x02 | (same shape as Beacon) |
 | Text | 0x03 | UTF-8 bytes (≤ 4096) |
-| AI_Request | 0x04 | UTF-8 body (structured local request) |
-| AI_Response | 0x05 | UTF-8 body |
+| AI_Request | 0x04 | u16 LE body_len + UTF-8 body (built by `build_ai_payload`, exact length checked) |
+| AI_Response | 0x05 | u16 LE body_len + UTF-8 body |
 | SeedAnnouncement | 0x06 | 24B seed \|\| sampler_u8 \|\| count u32 \|\| reserved u8 (encoder writes 30 bytes; parser accepts 29+) |
 | Readout | 0x07 | 24B seed || sampler_u8 || count u32 || quantized INT8[] |
 | Ack | 0x08 | msg_id [16] || status u8 |
@@ -96,7 +97,7 @@ Implemented in `telegnosis-protocol::fragment` and orchestrated by `telegnosis-n
 - The full original signed envelope wire bytes are split into chunks of at most `budget - 190` bytes (where 190 = 186 envelope overhead + 4 fragment header bytes).
 - Each fragment's payload is `fragment_index u16 LE || fragment_total u16 LE || chunk` (`fragment_payload` / `serialize_fragment`). Budgets of 190 bytes or less cannot carry a fragment and are rejected.
 - Each fragment is wrapped in its own signed outer envelope of the same `msg_type` with the `FRAGMENT` (0x02) flag set, the original `session_id`, a unique fragment `msg_id` (original `msg_id` with byte 0 XORed by `0xFF` and bytes 14..16 replaced by fragment index LE), and its own Ed25519 signature and CRC-32. Receivers require `msg_id[14..16]` to equal the fragment `index`.
-- Fragments may arrive out of order; reassembly groups are keyed by `(fingerprint8(verified outer sender), outer session_id)` so fragments signed by other keys cannot mix into the group. `Reassembler` deduplicates repeated fragment indices idempotently, enforces `MAX_REASSEMBLY_BUFFER = 8192` per group on insertion (not only at completion), and also enforces a global partial-byte budget of `max_entries * MAX_REASSEMBLY_BUFFER` (`MAX_FRAGMENTS = 64`).
+- Fragments may arrive out of order; reassembly groups are keyed by `(owner = fingerprint8(verified outer sender), group_id = outer msg_id with bytes 14..16 zeroed)` so fragments signed by other keys cannot mix and reusing `session_id` across distinct inner messages keeps groups separate. `Reassembler` deduplicates repeated fragment indices idempotently, enforces `MAX_REASSEMBLY_BUFFER = 8192` per group on insertion, a global partial-byte budget of `max_entries * MAX_REASSEMBLY_BUFFER` (`MAX_FRAGMENTS = 64`), and a per-owner quota of concurrent partial groups (default 8; owner eviction only evicts that owner's own oldest groups, so one sender cannot evict another sender's partial group).
 - Outer fragments are validated for signature, expiry, and destination but are NOT inserted into the message-level replay guard, so retransmitted fragments after partial loss are accepted. Duplicate buffered fragment indices are ignored by `Reassembler`. Once reassembled, the inner envelope is validated end to end (signature, expiry, original inner `msg_id` in replay guard, destination check, payload schema for `msg_type`). Replays of the completed inner `msg_id` are rejected as `Duplicate` and never duplicate inbox entries.
 - Replay guard uses deterministic insertion-order eviction (never wall-clock timestamps), is bounded at 8,192 IDs in `Node`, and is persisted atomically with inbox/peers in `state.json` (under an exclusive `node.lock` transaction with reload-before-write) so replay protection survives restarts and concurrent state updates do not clobber each other.
 
@@ -108,7 +109,8 @@ Implemented in `telegnosis-protocol::fragment` and orchestrated by `telegnosis-n
 - CRC-32/IEEE over header||payload||signature matches
 - Ed25519 signature verifies over the exact received header bytes || payload
 - expires_ms != 0 and expires_ms > now (reject expired, including exact boundary `expires_ms == now`)
-- payload conforms to `msg_type` schema (`validate_payload_schema`, including valid UTF-8 for Text/Error/AI)
+- payload conforms to canonical `msg_type` schema (`validate_payload_schema`: Beacon exact 23B; SeedAnnouncement 29B legacy or 30B with reserved byte 29 == 0 and no extra trailing bytes; Ack exact 17B; Readout exact 29+count with non-overflowing arithmetic; AI u16 LE length + valid UTF-8)
+- on `telegnosis-node`, remaining validity `expires_ms - now` must not exceed `max_accepted_ttl_ms` (default 24h, `Node.max_accepted_ttl_ms`) so accepted messages cannot carry arbitrarily long replay horizons
 - seen not in replay guard
 - sampler_u8 known, seed bytes finite, level in range
 - Ack: msg_id must match a pending send; Error: code 0 is valid
@@ -116,15 +118,19 @@ Implemented in `telegnosis-protocol::fragment` and orchestrated by `telegnosis-n
 
 ## 7. Encryption (optional)
 
-X25519 static + ephemeral, HKDF-SHA256 ("telegnosis-enc-v1"), ChaCha20-Poly1305, 12-byte nonce, AAD `"telegnosis-enc"`, magic 0xE1. The wire protocol always carries the cleartext envelope; encryption is an optional layer applied on top (see `telegnosis-protocol::crypto`). The default on the wire is plaintext-signed; encryption is for additional transports.
+`encrypt_with_identity(&msg, peer_x25519_public, sender_identity)` encrypts `msg.payload` with X25519 ephemeral+static DH, HKDF-SHA256 (`telegnosis-enc-v1`), and ChaCha20-Poly1305 (12-byte random nonce), with AEAD AAD = `"telegnosis-enc-envelope-v1" || canonical_header_bytes` (header with `payload_len` set to ciphertext length and `FLAG_ENCRYPTED` 0x08 set). It sets `header.sender = sender_identity.public` and signs the encrypted header||payload.
+
+Because the AAD covers `sender`, `dest`, `msg_type`, `msg_id`, `session_id`, `seq`, timestamps, `flags`, and `payload_len`, ciphertext transplanted into a new envelope (even re-signed by another key, or with changed `dest`/`expires_ms`/`msg_id`) fails AEAD verification. Decrypt with `decrypt_envelope_payload(&msg, self_x25519_secret)` after verifying the outer signature; it checks `FLAG_ENCRYPTED`, `payload_len`, envelope CRC/signature/expiry, and AEAD AAD. Default on-wire behavior remains plaintext-signed; `telegnosis listen` handles plaintext envelopes. Low-level `encrypt_payload`/`decrypt_payload` (fixed AAD `b"telegnosis-enc"`) remain available as raw byte primitives and reject all-zero (low-order) X25519 shared secrets.
 
 ## 8. Acknowledgment & retry
 
 - `FLAG_ACK_REQUESTED` is set by `telegnosis-node` on direct (non-broadcast) messages to request a receiver ack. Broadcasts never request ACKs (avoids ACK storms).
 - Receivers running `telegnosis listen` with `allow_send = true` reply with a signed `Ack` (`msg_id` of the inner message) for valid non-broadcast messages with `FLAG_ACK_REQUESTED`. Nodes with `allow_send = false` never transmit ACKs or retries.
-- `telegnosis-node` tracks all sent unacknowledged messages in a bounded outbox (max 256 active entries, `OutboxFull` is returned BEFORE sending any frames if full) with `attempts`, `next_retry_ms`, `last_error`, and `transport_label` (retries only run on a matching transport label). Outbox entries stay queued across `state.json` restarts until a valid signed `Ack` referencing their `msg_id` (and in `sent_ids`) arrives and clears them, or until marked `expired`.
+- `telegnosis-node` reserves the outbox slot inside the Phase-1 state transaction BEFORE emitting any frames (hard cap of 256 active entries and 8 MiB total queued frame bytes, plus `OutboxFull` before sending anything when full, even under concurrent handles on one directory). Entries carry `dest` (original recipient), `transport_label`, and hex-encoded `frames` in `state.json`.
+- Outbox entries stay queued across restarts until cleared by a valid `Ack` or marked `expired`. A valid clearing `Ack` MUST be non-broadcast, addressed to this node, carry `status == 0`, and be signed by `entry.dest` (the original message recipient). ACKs from unrelated keys, broadcast ACKs, nonzero-status ACKs, and unknown message IDs are rejected (`InvalidAck` / `UnknownAck`) without mutating replay state or inbox. `send_ack` allocates and persists `seq` transactionally.
+- Concurrent `retry_outbox` calls claim entries via persisted `claim_token` + `claim_until_ms` (2-minute lease). Phase 3 updates `attempts` and `next_retry_ms` only if the entry still exists and its `claim_token` matches our lease, preventing double-picks during slow serial/RF sends.
 - backoff = base_backoff_ms × 2^min(attempts, 8), capped at 2^8. 4 attempts by default (1 initial + 3 retries, configurable via `max_attempts`); entries reaching `max_attempts` are marked `expired` and kept in `outbox` rather than silently dropped (expired entries are reclaimed before `OutboxFull` when adding new entries).
-- Retries run on subsequent sends and on a ~1-second timer tick during `telegnosis listen` (when `allow_send = true`). Retransmissions resend the original signed frames; outer fragment dedup and inner replay guards make duplicate delivery idempotent at the application inbox.
+- Retries run on subsequent sends (when due entries exist and outbox is not full) and on a ~500ms timer checked at the top of every `telegnosis listen` loop pass (when `allow_send = true`), so inbound packet floods cannot starve retries. Retransmissions resend the original signed frames; outer fragment dedup and inner replay guards make duplicate delivery idempotent at the application inbox.
 - Replay guard persists seen msg_ids; loaded seen-IDs survive restart.
 
 ## 9. Error codes

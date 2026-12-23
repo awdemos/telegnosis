@@ -18,6 +18,7 @@ pub const TYPE_ERROR: u8 = 0x09;
 pub const FLAG_ACK_REQUESTED: u8 = 0x01;
 pub const FLAG_FRAGMENT: u8 = 0x02;
 pub const FLAG_RETRANSMIT: u8 = 0x04;
+pub const FLAG_ENCRYPTED: u8 = 0x08;
 
 pub const MAX_PAYLOAD_LEN: usize = 4096;
 pub const MAX_ENVELOPE_LEN: usize = 8192;

@@ -93,11 +93,19 @@ impl AiAdapter for StdioAiAdapter {
         let stdin_data =
             serde_json::to_string(&request).map_err(|e| AiError::BadResponse(e.to_string()))?;
 
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // Isolate the child in its own process group so timeouts kill grandchildren
+        // too (preventing orphan grandchildren from holding stdout open forever).
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| AiError::Unavailable(format!("spawn failed: {e}")))?;
 
@@ -121,7 +129,7 @@ impl AiAdapter for StdioAiAdapter {
         // deadlocks on child exit. The parent retains ownership of `child` and
         // can kill/reap it on timeout.
         let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let res = run_pipe_io(&mut stdin, stdout, &stdin_data);
             let _ = tx.send(res);
         });
@@ -133,22 +141,26 @@ impl AiAdapter for StdioAiAdapter {
                     Some(status) if status.success() => {}
                     Some(status) => {
                         reap_child(&mut child);
+                        let _ = worker.join();
                         return Err(AiError::Unavailable(format!("child exited with {status}")));
                     }
                     None => {
-                        // Child printed a complete line but stayed alive: reap it
-                        // best-effort and use the response line it already produced.
+                        // Child printed a complete line but stayed alive: reap its
+                        // process group so pipes and threads are released.
                         reap_child(&mut child);
                     }
                 }
+                let _ = worker.join();
                 self.decide_from_line(&line)
             }
             Ok(Err(e)) => {
                 reap_child(&mut child);
+                let _ = worker.join();
                 Err(e)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 reap_child(&mut child);
+                let _ = worker.join();
                 Err(AiError::Unavailable(format!(
                     "child timed out after {:?}",
                     self.timeout
@@ -156,6 +168,7 @@ impl AiAdapter for StdioAiAdapter {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 reap_child(&mut child);
+                let _ = worker.join();
                 Err(AiError::Internal("AI worker thread disconnected".into()))
             }
         }
@@ -215,8 +228,22 @@ fn wait_briefly(child: &mut Child, grace: Duration) -> Option<std::process::Exit
 }
 
 fn reap_child(child: &mut Child) {
+    #[cfg(unix)]
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 {
+        // SAFETY: kill(2) with a negative pid and SIGKILL sends a signal to the
+        // process group led by `pid` (created with process_group(0)). No pointers
+        // or memory are involved.
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +320,69 @@ mod tests {
         let err = a.on_message(&sample_msg()).unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn timeout_with_background_grandchild_leaks_no_threads_or_processes() {
+        let token = format!("tg-grandchild-{}", std::process::id());
+        // Background grandchild inherits stdout and sleeps long after direct shell exits.
+        let script = format!("exec -a {token} sleep 60 & exec sleep 60");
+        let threads_before = count_threads();
+        for _ in 0..5 {
+            let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.clone()])
+                .with_timeout(Duration::from_millis(120));
+            let err = a.on_message(&sample_msg()).unwrap_err();
+            assert!(matches!(err, AiError::Unavailable(_)));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let threads_after = count_threads();
+        assert!(
+            threads_after <= threads_before + 1,
+            "worker threads leaked: before={threads_before} after={threads_after}"
+        );
+        let orphans = count_processes_with_token(&token);
+        assert_eq!(
+            orphans, 0,
+            "orphan grandchild processes survived: {orphans}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn count_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|d| d.count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(not(unix))]
+    fn count_threads() -> usize {
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_processes_with_token(token: &str) -> usize {
+        let mut count = 0;
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for e in entries.flatten() {
+                let Ok(name) = e.file_name().into_string() else {
+                    continue;
+                };
+                if !name.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(bytes) = std::fs::read(format!("/proc/{name}/cmdline")) {
+                    let argv0 = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
+                    if argv0 == token.as_bytes() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn count_processes_with_token(_token: &str) -> usize {
+        0
     }
 }

@@ -15,10 +15,11 @@ pub use crypto::{decrypt_payload, encrypt_payload, fingerprint8, sign_identity, 
 pub use error::{ProtocolError, ProtocolResult};
 pub use fragment::{
     fragment_payload, parse_fragment, serialize_fragment, Fragment, Reassembler, MAX_FRAGMENTS,
+    MAX_REASSEMBLY_BUFFER,
 };
 pub use message::{
-    MessageHeader, MessageType, FLAG_ACK_REQUESTED, FLAG_FRAGMENT, FLAG_RETRANSMIT, HEADER_LEN,
-    MAX_ENVELOPE_LEN, MAX_PAYLOAD_LEN, PROTOCOL_VERSION,
+    MessageHeader, MessageType, FLAG_ACK_REQUESTED, FLAG_ENCRYPTED, FLAG_FRAGMENT, FLAG_RETRANSMIT,
+    HEADER_LEN, MAX_ENVELOPE_LEN, MAX_PAYLOAD_LEN, PROTOCOL_VERSION,
 };
 pub use payload::{
     build_ack_payload, build_ai_payload, build_beacon_payload, build_error_payload,
@@ -104,6 +105,9 @@ impl ReplayGuard {
         Ok(())
     }
 
+    /// Drop entries older than `ttl_ms` by insertion timestamp. Callers must only
+    /// pass a `ttl_ms` at least as large as the maximum lifetime of protected
+    /// messages, or unexpired messages can be replayed after pruning.
     pub fn prune(&mut self, now_ms: u64, ttl_ms: u64) {
         self.seen
             .retain(|_, first_seen| now_ms.saturating_sub(*first_seen) <= ttl_ms);
@@ -203,22 +207,39 @@ pub fn validate_received(
     Ok((env.header, env.payload))
 }
 
-/// Full optional end-to-end encryption: encrypt the payload with the peer's
-/// static X25519 key, and sign the ENCRYPTED payload (new signature).
+fn envelope_aead_aad(header: &MessageHeader) -> Vec<u8> {
+    let mut aad = b"telegnosis-enc-envelope-v1".to_vec();
+    aad.extend_from_slice(&header.encode_header_bytes());
+    aad
+}
+
+/// Full optional end-to-end encryption: encrypt `msg.payload` to `peer_x25519_public`
+/// with AAD bound to the complete canonical envelope header, set `FLAG_ENCRYPTED`
+/// and `header.sender = identity.public`, and sign the encrypted envelope.
 pub fn encrypt_with_identity(
     msg: &SignedMessage,
     peer_x25519_public: &[u8; 32],
     identity: &crypto::Identity,
 ) -> ProtocolResult<SignedMessage> {
-    let encrypted = crypto::encrypt_payload(peer_x25519_public, &msg.payload)?;
-    if encrypted.len() > MAX_PAYLOAD_LEN {
+    if msg.header.flags & FLAG_ENCRYPTED != 0 {
+        return Err(ProtocolError::Malformed("message is already encrypted"));
+    }
+    let expected_len = crypto::ENCRYPTED_HEADER_LEN + msg.payload.len() + crypto::AEAD_TAG_LEN;
+    if expected_len > MAX_PAYLOAD_LEN {
         return Err(ProtocolError::PayloadTooLarge(
-            encrypted.len(),
+            expected_len,
             MAX_PAYLOAD_LEN,
         ));
     }
     let mut header = msg.header.clone();
-    header.payload_len = encrypted.len() as u32;
+    header.sender = identity.public;
+    header.flags |= FLAG_ENCRYPTED;
+    header.payload_len = expected_len as u32;
+    let aad = envelope_aead_aad(&header);
+    let encrypted = crypto::encrypt_payload_aad(peer_x25519_public, &msg.payload, &aad)?;
+    if encrypted.len() != expected_len {
+        return Err(ProtocolError::Crypto("unexpected ciphertext length".into()));
+    }
     let header_bytes = header.encode_header_bytes();
     let signature = crypto::sign_identity(&header_bytes, &encrypted, identity);
     Ok(SignedMessage {
@@ -226,6 +247,26 @@ pub fn encrypt_with_identity(
         payload: encrypted,
         signature,
     })
+}
+
+/// Verify and decrypt an envelope produced by `encrypt_with_identity` using this
+/// node's static X25519 secret. Checks envelope structure/CRC, Ed25519 signature
+/// and expiry via `validate_received`, and AEAD context binding to the header.
+pub fn decrypt_envelope_payload(
+    msg: &SignedMessage,
+    self_x25519_secret: &[u8; 32],
+) -> ProtocolResult<Vec<u8>> {
+    if msg.header.flags & FLAG_ENCRYPTED == 0 {
+        return Err(ProtocolError::Malformed("message is not flagged encrypted"));
+    }
+    if msg.header.payload_len as usize != msg.payload.len() {
+        return Err(ProtocolError::Malformed("payload_len mismatch"));
+    }
+    let wire = encode_envelope(&msg.header, &msg.payload, msg.signature);
+    let now = now_ms();
+    validate_received(&wire, now, None)?;
+    let aad = envelope_aead_aad(&msg.header);
+    crypto::decrypt_payload_aad(self_x25519_secret, &msg.payload, &aad)
 }
 
 #[cfg(test)]

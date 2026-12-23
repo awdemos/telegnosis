@@ -1,16 +1,18 @@
 //! Sampling geometries over the seed aperture window.
 
-/// Sampling geometries.
+/// Sampling geometries. Discriminants 0..=3 are pinned for FNV-1a digest synthesis
+/// (distinct from the 1..=4 wire sampler IDs in `telegnosis-protocol`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplerKind {
     /// n x n grid.
-    CartesianGrid,
+    CartesianGrid = 0,
     /// 3 x 3 rule-of-thirds aperture (9 points).
-    RuleOfThirds,
+    RuleOfThirds = 1,
     /// Golden-angle Vogel spiral (N points).
-    VogelSpiral,
+    VogelSpiral = 2,
     /// 120-degree tripod with k arms (N = 3 * k points) using 120-degree rotational symmetry.
-    HarmonicTripod,
+    HarmonicTripod = 3,
 }
 
 impl SamplerKind {

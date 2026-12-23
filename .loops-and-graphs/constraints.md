@@ -53,3 +53,31 @@ This file records accepted constraints from adversarial review waves so later sp
 - CONSTRAINT: `simulate-demo` uses `tempfile` RAII `TempDir` guards so temp state dirs are unique and always cleaned up on success and `?` failure paths.
   EVIDENCE: `crates/telegnosis-cli/src/main.rs` `cmd_simulate_demo` and passing `simulate_demo_passes_without_network` test.
   SCOPE: `telegnosis-cli`.
+
+- CONSTRAINT: Outbox slots are reserved in the Phase-1 transaction before any network frames are emitted; Phase 3 never re-pushes entries. Entries carry `dest` and hex-encoded `frames`. Concurrent `retry_outbox` uses token leases (`claim_token`, `claim_until_ms`) and Phase 3 only updates entries matching its token.
+  EVIDENCE: `crates/telegnosis-node/tests/wave2.rs` (`concurrent_phase3_cannot_exceed_256_outbox_cap`, `early_ack_during_phase2_is_not_resurrected_by_send_phase3`, `retry_claim_lease_prevents_double_pick_under_slow_phase2`).
+  SCOPE: `telegnosis-node` send/outbox paths.
+
+- CONSTRAINT: Outbox entries are cleared only by non-broadcast ACKs with `status == 0` signed by `entry.dest` (original recipient); broadcast ACKs, wrong-signer ACKs, and status!=0 ACKs are rejected without state mutation. `send_ack` persists `seq` via `with_transaction`.
+  EVIDENCE: `forged_ack_from_unrelated_key_broadcast_or_status1_never_clears_outbox`, `send_ack_seq_monotonic_across_transactions`.
+  SCOPE: `telegnosis-node` Ack handling and `send_ack`.
+
+- CONSTRAINT: Reassembly group discriminator in Node is inner `msg_id` prefix (outer `msg_id` with bytes 14..16 zeroed) plus verified sender owner (`add_fragment_for_owner`); `Reassembler` enforces per-owner concurrent group quota so one owner cannot evict another owner's partial group.
+  EVIDENCE: `same_sender_session_reuse_interleaved_groups_isolated_by_msgid_prefix`, `single_attacker_owner_cannot_evict_victim_partial_group`, `reassembler_per_owner_quota_protects_other_owners`.
+  SCOPE: `telegnosis-protocol/src/fragment.rs`, `telegnosis-node/src/lib.rs`.
+
+- CONSTRAINT: Optional envelope encryption (`encrypt_with_identity` / `decrypt_envelope_payload`) sets `FLAG_ENCRYPTED` and `header.sender = identity.public` and binds AEAD AAD to canonical header bytes. Legacy fixed-AAD primitives must not be presented as context-bound.
+  EVIDENCE: `crates/telegnosis-protocol/tests/wave2.rs` (`encrypted_envelope_roundtrip_and_transplant_rejected`, `encrypt_with_identity_rebinds_sender_to_signer_identity`).
+  SCOPE: `telegnosis-protocol` encryption API.
+
+- CONSTRAINT: `state.json` and key temp files are created 0600 and new state dirs 0700; state/key reads are bounded and require regular files; loaded state vectors are normalized to caps. `Node` rejects inbound remaining expiry horizons exceeding `max_accepted_ttl_ms`. Stored message display fallback only handles past expiry and still verifies signature and schema. `parse_readout` uses `count != payload.len() - 29` (no 32-bit overflow). `build_ai_payload` is fallible `ProtocolResult<Vec<u8>>`.
+  EVIDENCE: `state_permissions_normalized_and_non_regular_files_rejected`, `expiry_horizon_and_loaded_state_normalization`, `crates/telegnosis-cli/tests/cli.rs` (`messages_show_skips_corrupt_and_never_displays_bad_signature`), `parse_readout_u32_max_count_never_overflows`, `canonical_payload_schema_rules`.
+  SCOPE: `telegnosis-node`, `telegnosis-cli`, `telegnosis-protocol/src/payload.rs`.
+
+- CONSTRAINT: `StdioAiAdapter` on Unix spawns child in its own process group (`process_group(0)`) and kills the whole group with SIGKILL before `wait()` on non-clean and lingering-child paths, joining the worker thread so no worker leaks from grandchild-held pipes. `SerialTransport::recv` yields regularly during noise resync (bounded 256 pops per pass) and maps BrokenPipe/ConnectionReset/NotFound/UnexpectedEof to `TransportError::Closed`. `cmd_listen` checks `last_retry` timer on every loop pass.
+  EVIDENCE: `timeout_with_background_grandchild_leaks_no_threads_or_processes`, `continuous_noise_stream_is_preemptible_by_tokio_timeout`, `broken_pipe_maps_to_closed_transport_error`, `crates/telegnosis-cli/tests/cli.rs` (`outbox_retries_not_starved_by_incoming_udp_flood`).
+  SCOPE: `telegnosis-ai`, `telegnosis-transport/src/serial.rs`, `telegnosis-cli`.
+
+- CONSTRAINT: FNV-1a synthesis digest order is `seed_bytes || sampler_digest_id (0..=3 #[repr(u8)]) || quantized` and spec/docs state this exact order. Dev profile pins opt-level 2 for crypto dependency crates (`ed25519-dalek`, `curve25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `sha2`).
+  EVIDENCE: `docs/protocol.md` §2, `sampler.rs` `#[repr(u8)]`, golden digest test passing, node tests faster in dev profile.
+  SCOPE: `telegnosis-core`, `Cargo.toml`, docs.

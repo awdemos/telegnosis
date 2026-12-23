@@ -73,7 +73,7 @@ Put `target/debug` on `PATH` to run `telegnosis ...` directly, or use `cargo run
 
 - **Default: receive-only.** Transmission requires `transmission.allow_send = true` in the config file and an explicit `send-text` or `send-seed` command.
 - CLI sends enforce `transmission.rate_limit_per_minute` (sliding 60-second window, persisted across restarts). Frames larger than `transmission.max_frame_size` or the transport MTU are fragmented (up to 64 fragments per message).
-- Unacknowledged direct messages (and failed sends) are tracked in a bounded persistent outbox (256 entries, exponential backoff, 4 attempts by default before being marked `expired`) and retransmitted until an ACK arrives. Outbox retries run on subsequent sends and on a timer during `listen` when `allow_send = true`. Listeners with `allow_send = true` send ACKs for direct, non-broadcast messages that set `FLAG_ACK_REQUESTED`.
+- Unacknowledged direct messages (and failed sends) are tracked in a bounded persistent outbox (256 active entries and 8 MiB total frames, slots reserved before sending, exponential backoff, 4 attempts by default before being marked `expired`) and retransmitted until an ACK arrives. Outbox retries run on subsequent sends and on a timer during `listen` when `allow_send = true` (checked every loop pass so floods cannot starve retries). Listeners with `allow_send = true` send ACKs for direct, non-broadcast messages that set `FLAG_ACK_REQUESTED`; only non-broadcast ACKs with `status = 0` signed by the original recipient clear an outbox entry.
 - Operators are responsible for radio licensing, frequency authorization, satellite-provider rules, power limits, and applicable underwater-acoustic restrictions. Telegnosis Link implements no jamming, no interference, and no restriction bypass.
 - AI adapters never hold identity keys and only emit drafts. AI-originated autonomous transmission is not implemented by the protocol layer.
 
@@ -113,7 +113,8 @@ See `docs/protocol.md`. TL;DR:
 - A `SeedAnnouncement` message (0x06) carries 24 bytes of seed + sampler u8 + count u32 (+ 1 reserved byte)
 - A `Readout` message (0x07) carries 24 bytes of seed + sampler u8 + count u32 + INT8 weights
 - Fragmentation splits the signed envelope across up to `MAX_FRAGMENTS = 64` outer envelopes so each fits `min(transport MTU, max_frame_size)`. Reassembly is namespaced by sender and session, deduplicates by fragment index, and enforces the 8192-byte buffer cap per group on insertion plus a global group-memory cap.
-- Replay protection: bounded insertion-order guard (8,192 IDs) seeded from persisted seen-IDs, so replay protection survives restarts and never evicts by wall-clock timestamps. The reserved header byte must be 0, signatures cover raw received header bytes, and `expires_ms` must be strictly greater than `now`.
+- Replay protection: bounded insertion-order guard (8,192 IDs) seeded from persisted seen-IDs, so replay protection survives restarts and never evicts by wall-clock timestamps. The reserved header byte must be 0, signatures cover raw received header bytes, `expires_ms` must be strictly greater than `now`, and node ingest enforces a maximum remaining expiry horizon (`max_accepted_ttl_ms`, default 24h).
+- Optional encryption (`encrypt_with_identity` / `decrypt_envelope_payload`) binds AEAD AAD to the signed envelope header (`FLAG_ENCRYPTED` 0x08), preventing ciphertext transplantation or re-attribution.
 
 ## Hardware adapters
 
@@ -144,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (79 tests, all passing with default and `--all-features`):
+Test coverage (98 tests, all passing with default and `--all-features`):
 
-- Core / FNS (`telegnosis-core`): 12 tests (24-byte layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 22 tests (round trips, CRC, signatures, encryption and low-order key rejection, fragmentation, replay, expiry, reserved-byte tamper rejection, insertion-order replay eviction, reassembler byte caps, 20,000 random parser inputs and CRC-repaired mutation checks)
-- Transport (`telegnosis-transport`): 11 tests (loopback, lossy profile, UDP, serial framing, delayed partial serial reads without desync, noise prefix resync)
-- Node (`telegnosis-node`): 19 integration tests (0600 key files, overwrite refusal, restart persistence, replay across restarts, receive authz, rate limits across restarts, fragmented/reordered delivery, outbox retry/expiry/ACK clearing, cross-sender fragment injection resistance, replay-eviction flood resistance, concurrent multi-process state writes without lost updates, rollback on persist failure, peers cap, outbox-full pre-check, clock rollback, fragment-limit error purity, end-to-end silent fragment loss recovery via ARQ and ACK)
-- AI adapters (`telegnosis-ai`): 8 tests (disabled, mock adapter, bad program error, heavy stderr no deadlock, linger-after-response no hang, partial output timeout, 200 KB response line, silent-child kill deadline)
-- CLI (`telegnosis-cli`): 7 integration tests (seed round trip, config validation, self-test, simulate-demo, two-process UDP send/listen with fragmentation plus receive-only and rate-limit checks, invalid config rejection on listen/config-validate, listener survival after hostile signed packets)
+- Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
+- Protocol (`telegnosis-protocol`): 27 tests (22 earlier protocol/adversarial/fuzz tests plus envelope-bound AEAD roundtrip/transplant rejection, sender rebind, 32-bit readout count overflow, canonical schema rules, per-owner reassembly quota)
+- Transport (`telegnosis-transport`): 13 tests (loopback, lossy, UDP, serial FakeModem framing, partial reads, noise resync, preemptible noise stream under tokio timeout, BrokenPipe closed mapping)
+- Node (`telegnosis-node`): 28 integration tests (18 earlier node/adversarial tests plus forged/broadcast/status-1 ACK rejection, 16-thread concurrent outbox cap, early-ACK non-resurrection, claim-lease double-pick prevention, session_id reuse isolation, monotonic `send_ack` seq, state.json 0600/dir 0700 and `/dev/zero` symlink rejection, expiry horizon and loaded-state normalization, per-owner fragment flood isolation)
+- AI adapters (`telegnosis-ai`): 9 tests (disabled, mock, bad program, heavy stderr, linger timeout, partial-output timeout, 200 KB line, silent-child deadline, process-group grandchild kill without thread/orphan leaks)
+- CLI (`telegnosis-cli`): 9 integration tests (7 earlier tests plus tampered/forged inbox lookup filtering, ARQ retry non-starvation under UDP packet floods)
 
 ## License
 

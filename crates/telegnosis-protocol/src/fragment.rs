@@ -6,12 +6,14 @@ use crate::error::{ProtocolError, ProtocolResult};
 
 pub const MAX_FRAGMENTS: usize = 64;
 pub const MAX_REASSEMBLY_BUFFER: usize = 4096 * 2; // bounded 2x payload cap
+pub const DEFAULT_MAX_GROUPS_PER_OWNER: usize = 8;
 
-/// A logical message is split across up to MAX_FRAGMENTS fragments.
-/// Each fragment envelope carries the SAME msg_id/session_id/seq and its
-/// own signature, and its payload carries a 4-byte fragment header:
+/// A logical envelope is split across up to MAX_FRAGMENTS fragments.
+/// Outer fragment envelopes share a 14-byte group prefix in msg_id[0..14] with
+/// fragment index in msg_id[14..16], carry their own signature, and carry a
+/// payload with a 4-byte fragment header:
 ///   fragment_index u16 (0-based) || fragment_total u16
-/// followed by the fragment chunk.
+/// followed by the fragment chunk. Reassembly groups are keyed by (owner, group_id).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment {
     pub index: u16,
@@ -43,7 +45,7 @@ pub fn fragment_payload(
     let mut out = Vec::with_capacity(total);
     for i in 0..total {
         let start = i * chunk_limit;
-        let end = (start + chunk_limit).min(payload.len());
+        let end = start.saturating_add(chunk_limit).min(payload.len());
         out.push(Fragment {
             index: i as u16,
             total: total as u16,
@@ -85,8 +87,9 @@ pub fn serialize_fragment(index: u16, total: u16, chunk: &[u8]) -> Vec<u8> {
 
 /// Bounded reassembly state machine keyed by msg_id.
 pub struct Reassembler {
-    in_progress: HashMap<[u8; 16], ReassemblyState>,
+    in_progress: HashMap<([u8; 8], [u8; 16]), ReassemblyState>,
     max_entries: usize,
+    max_groups_per_owner: usize,
     buffered_bytes: usize,
     max_total_bytes: usize,
 }
@@ -110,22 +113,43 @@ impl Reassembler {
         Self {
             in_progress: HashMap::new(),
             max_entries: entries,
+            max_groups_per_owner: DEFAULT_MAX_GROUPS_PER_OWNER.min(entries).max(1),
             buffered_bytes: 0,
             max_total_bytes: entries.saturating_mul(MAX_REASSEMBLY_BUFFER),
         }
     }
 
-    fn remove_group(&mut self, key: &[u8; 16]) -> Option<ReassemblyState> {
+    /// Set per-owner concurrent group quota (at least 1). Owner is `owner` passed to
+    /// `add_fragment_for_owner`, or `key[..8]` for `add_fragment`.
+    pub fn with_max_groups_per_owner(mut self, n: usize) -> Self {
+        self.max_groups_per_owner = n.max(1);
+        self
+    }
+
+    fn remove_group(&mut self, key: &([u8; 8], [u8; 16])) -> Option<ReassemblyState> {
         let state = self.in_progress.remove(key)?;
         self.buffered_bytes = self.buffered_bytes.saturating_sub(state.byte_len);
         Some(state)
     }
 
-    /// Add a verified fragment; returns the reassembled full payload when all
-    /// fragments have arrived, else None.
     pub fn add_fragment(
         &mut self,
         msg_id: [u8; 16],
+        index: u16,
+        total: u16,
+        chunk: Vec<u8>,
+        now_ms: u64,
+    ) -> ProtocolResult<Option<Vec<u8>>> {
+        let owner: [u8; 8] = msg_id[..8].try_into().unwrap_or([0u8; 8]);
+        self.add_fragment_for_owner(msg_id, owner, index, total, chunk, now_ms)
+    }
+
+    /// Add a verified fragment for `(owner, group_id)`; groups are quota-bounded
+    /// per `owner` so one sender's group churn evicts only its own partial groups.
+    pub fn add_fragment_for_owner(
+        &mut self,
+        group_id: [u8; 16],
+        owner: [u8; 8],
         index: u16,
         total: u16,
         chunk: Vec<u8>,
@@ -137,7 +161,8 @@ impl Reassembler {
         if index >= total {
             return Err(ProtocolError::Malformed("fragment index out of range"));
         }
-        if let Some(existing) = self.in_progress.get(&msg_id) {
+        let key = (owner, group_id);
+        if let Some(existing) = self.in_progress.get(&key) {
             if existing.total != total {
                 return Err(ProtocolError::Malformed("inconsistent fragment totals"));
             }
@@ -146,7 +171,26 @@ impl Reassembler {
             }
         }
 
-        if !self.in_progress.contains_key(&msg_id) {
+        if !self.in_progress.contains_key(&key) {
+            // Enforce per-owner group quota by evicting the oldest group of THIS owner only.
+            loop {
+                let owner_count = self.in_progress.keys().filter(|(o, _)| o == &owner).count();
+                if owner_count < self.max_groups_per_owner {
+                    break;
+                }
+                let oldest_for_owner = self
+                    .in_progress
+                    .iter()
+                    .filter(|((o, _), _)| o == &owner)
+                    .min_by_key(|(_, s)| s.created_ms)
+                    .map(|(k, _)| *k);
+                match oldest_for_owner {
+                    Some(k) => {
+                        self.remove_group(&k);
+                    }
+                    None => break,
+                }
+            }
             if self.in_progress.len() >= self.max_entries {
                 if let Some(oldest) = self
                     .in_progress
@@ -160,7 +204,7 @@ impl Reassembler {
             let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
             chunks.resize_with(total as usize, || None);
             self.in_progress.insert(
-                msg_id,
+                key,
                 ReassemblyState {
                     total,
                     chunks,
@@ -172,18 +216,18 @@ impl Reassembler {
 
         let group_bytes = self
             .in_progress
-            .get(&msg_id)
+            .get(&key)
             .map(|s| s.byte_len.saturating_add(chunk.len()))
             .unwrap_or(usize::MAX);
         if group_bytes > MAX_REASSEMBLY_BUFFER {
-            self.remove_group(&msg_id);
+            self.remove_group(&key);
             return Err(ProtocolError::PayloadTooLarge(
                 group_bytes,
                 MAX_REASSEMBLY_BUFFER,
             ));
         }
         if self.buffered_bytes.saturating_add(chunk.len()) > self.max_total_bytes {
-            self.remove_group(&msg_id);
+            self.remove_group(&key);
             return Err(ProtocolError::PayloadTooLarge(
                 self.buffered_bytes.saturating_add(chunk.len()),
                 self.max_total_bytes,
@@ -192,7 +236,7 @@ impl Reassembler {
 
         let state = self
             .in_progress
-            .get_mut(&msg_id)
+            .get_mut(&key)
             .ok_or(ProtocolError::Malformed("reassembly missing state"))?;
         state.byte_len = group_bytes;
         self.buffered_bytes = self.buffered_bytes.saturating_add(chunk.len());
@@ -209,13 +253,13 @@ impl Reassembler {
                 full.extend_from_slice(&chunk);
             }
         }
-        self.remove_group(&msg_id);
+        self.remove_group(&key);
         Ok(Some(full))
     }
 
     /// Drop stale partial assemblies (older than ttl_ms).
     pub fn evict_stale(&mut self, now_ms: u64, ttl_ms: u64) {
-        let stale: Vec<[u8; 16]> = self
+        let stale: Vec<([u8; 8], [u8; 16])> = self
             .in_progress
             .iter()
             .filter(|(_, s)| now_ms.saturating_sub(s.created_ms) > ttl_ms)

@@ -25,3 +25,20 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Optimize cryptographic dependencies in dev/test builds so unoptimized curve math
+# does not slow down unit and integration tests (workspace code stays debuggable).
+[profile.dev.package.ed25519-dalek]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.dev.package.x25519-dalek]
+opt-level = 2
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
