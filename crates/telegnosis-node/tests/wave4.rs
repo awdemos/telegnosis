@@ -64,7 +64,7 @@ fn to_pk(n: &Node) -> PeerRef {
 fn make_ack(signer: &Identity, dest: Option<[u8; 32]>, acked: [u8; 16], status: u8) -> Vec<u8> {
     build_message(
         MessageType::Ack,
-        build_ack_payload(acked, status),
+        build_ack_payload(acked, status).unwrap(),
         signer,
         dest,
         0,

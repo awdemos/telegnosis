@@ -23,6 +23,9 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// Canonical serialization:
 /// MAGIC(2) VERSION(1) TYPE(1) FLAGS(1) RSV(1) MSG_ID(16) SESSION_ID(8) SEQ(4)
 /// SENDER(32) DEST(32) CREATED_MS(8) EXPIRES_MS(8) PAYLOAD_LEN(4) PAYLOAD SIGNATURE(64) CRC32(4)
+/// # Panics
+/// In debug builds, panics if `payload.len() > MAX_PAYLOAD_LEN` or `header.payload_len != payload.len()`.
+/// Callers should set `header.payload_len = payload.len() as u32` and respect `MAX_PAYLOAD_LEN`.
 pub fn encode_envelope(header: &MessageHeader, payload: &[u8], signature: [u8; 64]) -> Vec<u8> {
     debug_assert!(payload.len() <= MAX_PAYLOAD_LEN);
     debug_assert_eq!(header.payload_len as usize, payload.len());

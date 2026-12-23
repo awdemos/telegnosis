@@ -9,8 +9,12 @@
 
 ## First-time setup
 
+Run from the repository root (puts the built `telegnosis` binary on PATH and copies a config):
+
 ```
 cargo build --workspace
+export PATH="$PWD/target/debug:$PATH"
+cp examples/loopback.json telegnosis-link.config.json
 telegnosis init
 telegnosis config-validate
 telegnosis seed-generate
@@ -108,7 +112,7 @@ See `docs/ai-stdio.md` for the wire contract.
 ## Disconnecting gracefully
 
 - `telegnosis listen` prints `(link closed)` and exits with a NON-ZERO status when the link closes or reports `TransportError::Closed` (so supervisors distinguish an unplugged/failed link from an operator stop). Ctrl-C (`SIGINT`) releases claim leases and exits with status 0.
-- Errors during `recv` print and continue for non-`once` listeners; rejected inbound frames print `(rejected: ...)` and are not stored in the inbox.
+- Errors during `recv` print `(recv error: ...)` and back off (50ms..5s) for non-`once` listeners; rejected inbound frames are coalesced into `(rejected N frame(s), last: ...)` summaries (at most ~2 log lines/sec during floods) and are not stored in the inbox.
 - Direct messages carry `FLAG_ACK_REQUESTED`. If the receiver already accepted a message and sees its ARQ retransmission (e.g. first ACK was lost), it re-sends an ACK without inserting a second inbox entry. Only non-broadcast `status = 0` ACKs signed by the original recipient clear outbox entries.
 - Outbox backoff is `base_backoff_ms * 2^min(attempts, 8)` (default base 1000 ms, 4 attempts maximum). After the last attempt an entry is marked `expired` and kept in `outbox` rather than silently dropped.
 ## Automatic ACK budget (`transmission.ack_rate_per_minute` and `ack_burst`)
@@ -119,3 +123,5 @@ rates: `ack_rate = max(90, 2 * rate_limit_per_minute)` and `ack_burst = max(8, r
 Set `transmission.ack_rate_per_minute` or `transmission.ack_burst` explicitly to
 override (set `ack_rate_per_minute: 0` to disable automatic ACKs on this node).
 
+
+Run `telegnosis pubkey` with `--config`/`--dir` to print the node's public key and fingerprint directly from the identity (works even if `identity.public` was not written after a crash and never writes to the directory).

@@ -1,6 +1,7 @@
 //! Typed payload builders/parsers (canonical binary, NOT JSON).
 
 use crate::error::{ProtocolError, ProtocolResult};
+use crate::message::MAX_PAYLOAD_LEN;
 use telegnosis_core::{SamplerKind, Seed};
 
 // Beacon payload layout:
@@ -68,6 +69,8 @@ pub struct ParsedSeedAnnouncement {
     pub count: u32,
 }
 
+/// Field-level parser accepting >=29 bytes (legacy 29-byte or 30-byte form plus any extension bytes).
+/// Canonical node ingest uses `validate_payload_schema` (only 29, or 30 with reserved byte 29 == 0).
 pub fn parse_seed_announcement(payload: &[u8]) -> ProtocolResult<ParsedSeedAnnouncement> {
     if payload.len() < 29 {
         return Err(ProtocolError::Malformed("seed announcement too short"));
@@ -151,6 +154,12 @@ pub fn parse_text(payload: &[u8]) -> ProtocolResult<String> {
 
 // AiRequest/AiResponse payload layout: u16 LE body_len + utf8 body
 pub fn build_ai_payload(body: &str) -> ProtocolResult<Vec<u8>> {
+    if body.len() > MAX_PAYLOAD_LEN - 2 {
+        return Err(ProtocolError::PayloadTooLarge(
+            body.len().saturating_add(2),
+            MAX_PAYLOAD_LEN,
+        ));
+    }
     let len = u16::try_from(body.len())
         .map_err(|_| ProtocolError::Malformed("ai body exceeds u16 length field"))?;
     let mut out = Vec::with_capacity(2 + body.len());
@@ -172,13 +181,17 @@ pub fn parse_ai_payload(payload: &[u8]) -> ProtocolResult<String> {
 }
 
 // Ack payload: msg_id 16 + status u8 (0 ok, 1 error)
-pub fn build_ack_payload(msg_id: [u8; 16], status: u8) -> Vec<u8> {
+pub fn build_ack_payload(msg_id: [u8; 16], status: u8) -> ProtocolResult<Vec<u8>> {
+    if status > 1 {
+        return Err(ProtocolError::Malformed("ack status must be 0 or 1"));
+    }
     let mut out = Vec::with_capacity(17);
     out.extend_from_slice(&msg_id);
     out.push(status);
-    out
+    Ok(out)
 }
 
+/// Parse a 17-byte Ack payload; `status` must be 0 (ok) or 1 (error).
 pub fn parse_ack(payload: &[u8]) -> ProtocolResult<([u8; 16], u8)> {
     if payload.len() != 17 {
         return Err(ProtocolError::Malformed("ack payload must be 17 bytes"));
@@ -198,6 +211,12 @@ pub fn validate_payload_schema(
     payload: &[u8],
 ) -> ProtocolResult<()> {
     use crate::message::MessageType;
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(ProtocolError::PayloadTooLarge(
+            payload.len(),
+            MAX_PAYLOAD_LEN,
+        ));
+    }
     match msg_type {
         MessageType::Beacon | MessageType::Capability => parse_beacon(payload).map(|_| ()),
         MessageType::Text => parse_text(payload).map(|_| ()),

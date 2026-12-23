@@ -1611,3 +1611,89 @@ fn serial_hangup_link_closed_exits_nonzero() {
 fn examples_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples")
 }
+
+#[test]
+fn pubkey_command_recovers_key_when_public_file_missing() {
+    let base = tmp_dir("pubkey-cmd");
+    let dir_a = base.join("a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let cfg_a = write_udp_config(&dir_a, "127.0.0.1:39301", "127.0.0.1:39302", false);
+    init_node_in(&cfg_a);
+
+    // Simulate crash after secret install but before identity.public write.
+    std::fs::remove_file(dir_a.join("node/identity.public")).unwrap();
+    let out = bin().args(["--config", &cfg_a, "pubkey"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "pubkey works when identity.public missing: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected_pk = hex::encode(
+        telegnosis_protocol::Identity::from_secret(
+            std::fs::read(dir_a.join("node/identity.secret"))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        )
+        .public,
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&expected_pk));
+    // Read-only command: does not write identity.public (works on read-only mounts too).
+    assert!(!dir_a.join("node/identity.public").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn custom_transport_key_label_renders_kind_not_unknown() {
+    let base = tmp_dir("label");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let cfg_b = write_udp_config(&dir_b, "127.0.0.1:39311", "127.0.0.1:39312", true);
+    init_node_in(&cfg_b);
+    let out = bin()
+        .args([
+            "--config",
+            &cfg_b,
+            "send-text",
+            "--to",
+            &hex::encode([0x55u8; 32]),
+            "--transport",
+            "satellite",
+            "label check",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        s.contains("transport: udp (network)"),
+        "expected kind label, got: {s}"
+    );
+    assert!(
+        !s.contains("transport: unknown"),
+        "must not print unknown for custom key"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn crate_manifest_licenses_match_root_license() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lic = std::fs::read_to_string(root.join("LICENSE")).unwrap();
+    assert!(lic.contains("SPDX-License-Identifier: LicenseRef-MITNCOAI-1.0"));
+    for crate_name in [
+        "telegnosis-core",
+        "telegnosis-protocol",
+        "telegnosis-transport",
+        "telegnosis-node",
+        "telegnosis-ai",
+        "telegnosis-cli",
+    ] {
+        let toml =
+            std::fs::read_to_string(root.join(format!("crates/{crate_name}/Cargo.toml"))).unwrap();
+        assert!(
+            toml.contains("license = \"LicenseRef-MITNCOAI-1.0\""),
+            "{crate_name} manifest license must match root LICENSE"
+        );
+    }
+}

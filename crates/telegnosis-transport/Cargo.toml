@@ -2,8 +2,8 @@
 name = "telegnosis-transport"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Async transport traits and concrete adapters (loopback, TCP/UDP, lossy sim, serial)"
+license = "LicenseRef-MITNCOAI-1.0"
+description = "Async transport traits and concrete adapters (loopback, UDP, lossy sim, serial)"
 
 [dependencies]
 thiserror = { workspace = true }

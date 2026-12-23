@@ -383,7 +383,8 @@ async fn ack_clears_outbox_and_unknown_ack_leaves_no_trace() {
             .try_into()
             .unwrap(),
         0,
-    );
+    )
+    .unwrap();
     let ack_wire = build_message(
         MessageType::Ack,
         ack,
@@ -399,7 +400,7 @@ async fn ack_clears_outbox_and_unknown_ack_leaves_no_trace() {
     b.handle_inbound(&ack_wire).expect("valid ack accepted");
     assert!(b.outbox.is_empty(), "ACK must clear matching outbox entry");
 
-    let bad_ack = build_ack_payload([0x77u8; 16], 0);
+    let bad_ack = build_ack_payload([0x77u8; 16], 0).unwrap();
     let bad_wire = build_message(
         MessageType::Ack,
         bad_ack,
@@ -604,7 +605,24 @@ async fn partial_silent_fragment_loss_recovered_by_arq_retry_and_ack() {
 fn outbox_fixture_entry(i: usize, dest: [u8; 32]) -> telegnosis_node::OutboxEntry {
     telegnosis_node::OutboxEntry {
         msg_id_hex: format!("{i:032x}"),
-        frames: vec![vec![0u8; 32]],
+        frames: vec![{
+            static FX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+            FX.get_or_init(|| {
+                build_message(
+                    MessageType::Text,
+                    b"fx".to_vec(),
+                    &Identity::generate(),
+                    None,
+                    0,
+                    3_600_000,
+                    1,
+                    now_ms(),
+                )
+                .unwrap()
+                .to_wire_bytes()
+            })
+            .clone()
+        }],
         attempts: 1,
         next_retry_ms: now_ms() + 60_000_000,
         last_error: None,

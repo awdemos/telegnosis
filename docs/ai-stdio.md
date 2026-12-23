@@ -63,6 +63,6 @@ Recognized `decision` strings (underscore names, NOT hyphenated):
 | `ignore` | No output. |
 
 Optional `text` field is a string for `reply_draft`. Unknown `decision` values or
-invalid JSON return `AiError::BadResponse` and are printed as non-fatal `(AI error: ...)`
+invalid JSON return `AiError::BadResponse` and are printed as non-fatal `AI error: ...`
 lines by `listen`. The AI process never receives identity secret material and never
 originates transmissions by itself.
