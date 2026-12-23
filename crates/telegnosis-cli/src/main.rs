@@ -25,8 +25,8 @@ use telegnosis_protocol::crypto::{fingerprint8, Identity};
 use telegnosis_protocol::payload::*;
 use telegnosis_protocol::{now_ms, validate_received, MessageType};
 use telegnosis_transport::{
-    loopback_pair, lossy_pair, LoopbackTransport, LossyConfig, LossySimulator, Transport,
-    UdpTransport,
+    loopback_pair, loopback_pair_with_mtu, lossy_pair, LoopbackTransport, LossyConfig,
+    LossySimulator, Transport, UdpTransport,
 };
 
 macro_rules! tprintln {
@@ -489,7 +489,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 // ---------------- commands ----------------
 
-fn load_config_for_init(cli: &Cli) -> Result<Config> {
+fn load_config_or_default(cli: &Cli) -> Result<Config> {
     let explicit_env = std::env::var_os("TELEGNOSIS_LINK_CONFIG").is_some();
     let explicit_flag = cli.config.is_some();
     let default_file_exists =
@@ -503,7 +503,7 @@ fn load_config_for_init(cli: &Cli) -> Result<Config> {
 }
 
 fn cmd_init(cli: &Cli) -> Result<()> {
-    let cfg = load_config_for_init(cli)?;
+    let cfg = load_config_or_default(cli)?;
     let dir = node_dir_from_config(&cfg, cli.dir.as_deref());
     let node = Node::create(&dir)?;
     tprintln!("node created at {}", dir.display());
@@ -515,7 +515,7 @@ fn cmd_init(cli: &Cli) -> Result<()> {
 }
 
 fn cmd_pubkey(cli: &Cli) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref()).unwrap_or_else(|_| default_config());
+    let cfg = load_config_or_default(cli)?;
     let node = load_node(&cfg, cli.dir.as_deref())?;
     tprintln!("public key:  {}", hex::encode(node.identity().public));
     tprintln!("fingerprint: {}", node.fingerprint_hex());
@@ -523,7 +523,7 @@ fn cmd_pubkey(cli: &Cli) -> Result<()> {
 }
 
 fn cmd_keys_generate(cli: &Cli) -> Result<()> {
-    let cfg = load_config_for_init(cli)?;
+    let cfg = load_config_or_default(cli)?;
     let dir = node_dir_from_config(&cfg, cli.dir.as_deref());
     if Path::new(&dir).join("identity.secret").exists() {
         bail!(
@@ -697,7 +697,7 @@ async fn open_transport_inner(
         "loopback" => {
             // Keep the peer half alive for the lifetime of the transport so sends
             // are not rejected as Closed. Loopback is still in-process only.
-            let (a, b) = loopback_pair("cli-local", "cli-peer");
+            let (a, b) = loopback_pair_with_mtu("cli-local", "cli-peer", t.mtu);
             Ok(TransportKind::Loopback {
                 local: a,
                 _peer: Box::new(b),
@@ -938,6 +938,11 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     let mut link_closed_exit = false;
     let mut rejected_count: u64 = 0;
     let mut last_reject_log: Option<std::time::Instant> = None;
+    type AiWorkerMsg = (
+        telegnosis_ai::StdioAiAdapter,
+        Result<telegnosis_ai::AiDecision, telegnosis_ai::AiError>,
+    );
+    let mut ai_rx: Option<tokio::sync::oneshot::Receiver<AiWorkerMsg>> = None;
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
     loop {
         // Check retry timer on every loop pass so inbound floods cannot starve outbox retries.
@@ -950,21 +955,24 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
             last_retry = tokio::time::Instant::now();
         }
 
-        let recv_res = if cfg.transmission.allow_send {
-            tokio::select! {
-                _ = &mut ctrl_c => {
-                    tprintln!("(interrupt received, shutting down cleanly)");
-                    break;
-                }
-                r = tokio::time::timeout(std::time::Duration::from_secs(1), t.recv()) => r.ok(),
+        let recv_res = tokio::select! {
+            _ = &mut ctrl_c => {
+                tprintln!("(interrupt received, shutting down cleanly)");
+                break;
             }
-        } else {
-            tokio::select! {
-                _ = &mut ctrl_c => {
-                    tprintln!("(interrupt received, shutting down cleanly)");
-                    break;
+            r = tokio::time::timeout(std::time::Duration::from_secs(1), t.recv()) => r.ok(),
+            res = async {
+                match ai_rx.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending::<Option<AiWorkerMsg>>().await,
                 }
-                r = t.recv() => Some(r),
+            } => {
+                if let Some((adapter, result)) = res {
+                    ai = Some(adapter);
+                    print_ai_decision(result);
+                }
+                ai_rx = None;
+                continue;
             }
         };
         let Some(recv_res) = recv_res else {
@@ -1027,62 +1035,28 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
             }
             continue;
         }
-        // AI decision (no auto-transmission; drafts only)
-        if let Some(adapter) = ai.as_mut() {
-            if let Ok((header, payload)) = validate_received(&complete, now_ms(), None) {
-                let sender_fp = hex::encode(fingerprint8(&header.sender));
-                let inbound = telegnosis_ai::AiInbound {
-                    msg_id_hex: hex::encode(header.msg_id),
-                    msg_type: header.msg_type.to_u8(),
-                    sender_fingerprint_hex: sender_fp,
-                    text: match header.msg_type {
-                        MessageType::Text => parse_text(&payload).ok(),
-                        MessageType::AiRequest | MessageType::AiResponse => {
-                            parse_ai_payload(&payload).ok()
-                        }
-                        _ => None,
-                    },
-                    seed: if header.msg_type == MessageType::SeedAnnouncement {
-                        parse_seed_announcement(&payload).ok().map(|ann| ann.seed)
-                    } else {
-                        None
-                    },
-                    seed_sampler: if header.msg_type == MessageType::SeedAnnouncement {
-                        parse_seed_announcement(&payload).ok().map(|a| a.sampler)
-                    } else {
-                        None
-                    },
-                    readout_available: header.msg_type == MessageType::Readout,
-                };
-                match adapter.on_message(&inbound) {
-                    Ok(decision) => {
-                        match decision.kind {
-                            telegnosis_ai::AiDecisionKind::ReplyDraft => {
-                                tprintln!(
-                                    "AI (draft - NOT sent): {}",
-                                    sanitize_terminal(&decision.text.unwrap_or_default())
-                                );
-                            }
-                            telegnosis_ai::AiDecisionKind::ReconstructSeed => {
-                                tprintln!("AI: wants to reconstruct the seed (seed announcement observed)");
-                            }
-                            telegnosis_ai::AiDecisionKind::Escalate => {
-                                tprintln!("AI: escalation requested")
-                            }
-                            telegnosis_ai::AiDecisionKind::Ignore => {}
-                            telegnosis_ai::AiDecisionKind::AnnounceSeed => {
-                                tprintln!(
-                                    "AI: asked to announce seed — transmission disabled by default"
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => tprintln!("AI error: {e}"),
+        if once {
+            if let Some(adapter) = ai.as_mut() {
+                if let Some(inbound) = build_ai_inbound(&complete) {
+                    print_ai_decision(adapter.on_message(&inbound));
                 }
             }
-        }
-        if once {
             break;
+        }
+        // AI decision (no auto-transmission; drafts only). Runs on a dedicated worker thread
+        // so a slow adapter never blocks recv, ACKs, outbox retries, or SIGINT shutdown.
+        // At most one AI call is in flight at a time; messages arriving while busy skip AI.
+        if ai_rx.is_none() {
+            if let Some(mut adapter) = ai.take() {
+                if let Some(inbound) = build_ai_inbound(&complete) {
+                    let (tx, rx) = tokio::sync::oneshot::channel::<AiWorkerMsg>();
+                    std::thread::spawn(move || {
+                        let res = adapter.on_message(&inbound);
+                        let _ = tx.send((adapter, res));
+                    });
+                    ai_rx = Some(rx);
+                }
+            }
         }
     }
     if let Err(e) = node.release_owned_claims() {
@@ -1093,6 +1067,55 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     }
     Ok(())
 }
+fn build_ai_inbound(wire: &[u8]) -> Option<telegnosis_ai::AiInbound> {
+    let (header, payload) = validate_received(wire, now_ms(), None).ok()?;
+    Some(telegnosis_ai::AiInbound {
+        msg_id_hex: hex::encode(header.msg_id),
+        msg_type: header.msg_type.to_u8(),
+        sender_fingerprint_hex: hex::encode(fingerprint8(&header.sender)),
+        text: match header.msg_type {
+            MessageType::Text => parse_text(&payload).ok(),
+            MessageType::AiRequest | MessageType::AiResponse => parse_ai_payload(&payload).ok(),
+            _ => None,
+        },
+        seed: if header.msg_type == MessageType::SeedAnnouncement {
+            parse_seed_announcement(&payload).ok().map(|ann| ann.seed)
+        } else {
+            None
+        },
+        seed_sampler: if header.msg_type == MessageType::SeedAnnouncement {
+            parse_seed_announcement(&payload).ok().map(|a| a.sampler)
+        } else {
+            None
+        },
+        readout_available: header.msg_type == MessageType::Readout,
+    })
+}
+
+fn print_ai_decision(result: Result<telegnosis_ai::AiDecision, telegnosis_ai::AiError>) {
+    match result {
+        Ok(decision) => match decision.kind {
+            telegnosis_ai::AiDecisionKind::ReplyDraft => {
+                tprintln!(
+                    "AI (draft - NOT sent): {}",
+                    sanitize_terminal(&decision.text.unwrap_or_default())
+                );
+            }
+            telegnosis_ai::AiDecisionKind::ReconstructSeed => {
+                tprintln!("AI: wants to reconstruct the seed (seed announcement observed)");
+            }
+            telegnosis_ai::AiDecisionKind::Escalate => {
+                tprintln!("AI: escalation requested")
+            }
+            telegnosis_ai::AiDecisionKind::Ignore => {}
+            telegnosis_ai::AiDecisionKind::AnnounceSeed => {
+                tprintln!("AI: asked to announce seed (transmission disabled by default)");
+            }
+        },
+        Err(e) => tprintln!("AI error: {e}"),
+    }
+}
+
 async fn maybe_send_ack(
     cfg: &Config,
     node: &mut Node,

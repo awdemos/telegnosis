@@ -101,12 +101,17 @@ impl Default for Reassembler {
     }
 }
 
+/// Caller-supplied per-group metadata (e.g. outer msg_type, session_id, dest) that must
+/// stay identical across every fragment of the same group.
+pub type FragmentMeta = (u8, [u8; 8], [u8; 32]);
+
 struct ReassemblyState {
     total: u16,
     chunks: Vec<Option<Vec<u8>>>,
     created_ms: u64,
     order: u64,
     byte_len: usize,
+    meta: Option<FragmentMeta>,
 }
 
 impl Reassembler {
@@ -162,6 +167,34 @@ impl Reassembler {
         chunk: Vec<u8>,
         now_ms: u64,
     ) -> ProtocolResult<Option<Vec<u8>>> {
+        self.add_fragment_with_meta(
+            group_id,
+            owner,
+            Fragment {
+                index,
+                total,
+                chunk,
+            },
+            now_ms,
+            None,
+        )
+    }
+
+    /// Like `add_fragment_for_owner`, also enforcing that `meta` matches the first
+    /// fragment's `meta` for every subsequent fragment of this group.
+    pub fn add_fragment_with_meta(
+        &mut self,
+        group_id: [u8; 16],
+        owner: [u8; 8],
+        frag: Fragment,
+        now_ms: u64,
+        meta: Option<FragmentMeta>,
+    ) -> ProtocolResult<Option<Vec<u8>>> {
+        let Fragment {
+            index,
+            total,
+            chunk,
+        } = frag;
         if total == 0 || total > MAX_FRAGMENTS as u16 {
             return Err(ProtocolError::Malformed("bad fragment total"));
         }
@@ -172,6 +205,13 @@ impl Reassembler {
         if let Some(existing) = self.in_progress.get(&key) {
             if existing.total != total {
                 return Err(ProtocolError::Malformed("inconsistent fragment totals"));
+            }
+            if let (Some(want), Some(got)) = (existing.meta, meta) {
+                if want != got {
+                    return Err(ProtocolError::Malformed(
+                        "inconsistent fragment outer metadata",
+                    ));
+                }
             }
             if existing.chunks[index as usize].is_some() {
                 return Ok(None);
@@ -199,13 +239,33 @@ impl Reassembler {
                 }
             }
             if self.in_progress.len() >= self.max_entries {
-                if let Some(oldest) = self
-                    .in_progress
-                    .iter()
-                    .min_by_key(|(_, s)| (s.created_ms, s.order))
-                    .map(|(k, _)| *k)
-                {
-                    self.remove_group(&oldest);
+                // Under global cap pressure, evict an oldest group of an owner holding
+                // multiple partial groups first so a few flooding owners cannot evict
+                // other senders' lone in-progress groups.
+                let mut counts: HashMap<[u8; 8], usize> = HashMap::new();
+                for (o, _) in self.in_progress.keys() {
+                    *counts.entry(*o).or_insert(0) += 1;
+                }
+                let evict_key: Option<([u8; 8], [u8; 16])> = if counts.values().any(|c| *c > 1) {
+                    self.in_progress
+                        .iter()
+                        .filter(|((o, _), _)| counts.get(o).copied().unwrap_or(0) > 1)
+                        .min_by_key(|((o, _), s)| {
+                            (
+                                std::cmp::Reverse(counts.get(o).copied().unwrap_or(0)),
+                                s.created_ms,
+                                s.order,
+                            )
+                        })
+                        .map(|(k, _)| *k)
+                } else {
+                    self.in_progress
+                        .iter()
+                        .min_by_key(|(_, s)| (s.created_ms, s.order))
+                        .map(|(k, _)| *k)
+                };
+                if let Some(k) = evict_key {
+                    self.remove_group(&k);
                 }
             }
             let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
@@ -220,6 +280,7 @@ impl Reassembler {
                     created_ms: now_ms,
                     order,
                     byte_len: 0,
+                    meta,
                 },
             );
         }

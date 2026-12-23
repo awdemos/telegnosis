@@ -112,8 +112,14 @@ impl StdioAiAdapter {
                 }
             }
             Err(e) => {
+                let early = wait_briefly(child, Duration::from_millis(50));
                 reap_child(child);
-                Err(e)
+                match early {
+                    Some(status) if !status.success() => {
+                        Err(AiError::Unavailable(format!("child exited with {status}")))
+                    }
+                    _ => Err(e),
+                }
             }
         }
     }
@@ -443,6 +449,25 @@ mod tests {
         let mut a = StdioAiAdapter::new("/nonexistent/binary-xyz", vec![]);
         let err = a.on_message(&sample_msg()).unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonzero_exit_with_empty_or_partial_stdout_maps_to_unavailable() {
+        let mut empty =
+            StdioAiAdapter::new("sh", vec!["-c".into(), "cat >/dev/null; exit 7".into()]);
+        let err = empty.on_message(&sample_msg()).unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)), "got {err:?}");
+
+        let mut partial = StdioAiAdapter::new(
+            "sh",
+            vec![
+                "-c".into(),
+                "cat >/dev/null; printf '{\"decision\":' ; exit 3".into(),
+            ],
+        );
+        let err = partial.on_message(&sample_msg()).unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)), "got {err:?}");
     }
 
     #[test]
