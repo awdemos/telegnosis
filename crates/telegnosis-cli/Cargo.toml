@@ -31,6 +31,7 @@ default = []
 serial = ["telegnosis-transport/serial"]
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = { workspace = true }
 telegnosis-protocol = { path = "../telegnosis-protocol" }
 telegnosis-node = { path = "../telegnosis-node" }

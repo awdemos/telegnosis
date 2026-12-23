@@ -1,34 +1,68 @@
-# AI stdio integration — contract
+# AI stdio wire contract
 
-Telegnosis Link never bundles or requires a large language model. Local AI processes
-connect via a newline-delimited JSON stdio protocol.
+`StdioAiAdapter` spawns the configured `ai.program` executable once per inbound
+message (passing no extra arguments) with piped stdin and stdout. Stderr is
+redirected to `/dev/null` so verbose stderr logging cannot deadlock the child.
+On Unix the adapter runs the child in its own process group and communicates over
+non-blocking pipes with an absolute deadline (`StdioAiAdapter` default 10s; the
+adapter timeout bounds a single call). On timeout or protocol error the process
+group is killed (`SIGKILL`) and the direct child reaped before returning an error.
 
-## Inbound (stdin, one JSON object per line)
-
-```json
-{"type":"inbound","msg_id_hex":"...","msg_type":3,"sender_fingerprint_hex":"...",
- "text":"hello","seed":{"cx":0.1,"cy":0.0,"level":1.0},"seed_sampler":"vogel-spiral",
- "readout_available":false}
-```
-
-`msg_type`: 1=beacon 2=capability 3=text 4=ai-request 5=ai-response 6=seed 7=readout 8=ack 9=error.
-
-`seed` and `seed_sampler` are present only for seed announcements. `text` is a decoded UTF-8 body for `text`/`ai-request`/`ai-response` messages, otherwise absent.
-
-## Outbound (stdout, one JSON object per line)
+## Request (one JSON line on child stdin, terminated by `\n`, then stdin closed)
 
 ```json
-{"kind":"reply-draft","text":"draft text — not sent","seed":null}
+{
+  "op": "on_message",
+  "msg_id": "<32 hex chars of inner msg_id>",
+  "type": 3,
+  "sender": "<16 hex chars of sender public key fingerprint>",
+  "text": "<decoded UTF-8 body or null>",
+  "has_seed": false,
+  "has_readout": false
+}
 ```
 
-`kind` ∈ `ignore | reply-draft | announce-seed | reconstruct-seed | escalate`.
-`text` is required for `reply-draft`. `seed` is required for `announce-seed` (operator must explicitly enable). For `reconstruct-seed` and `escalate`, `text` is optional.
+Fields emitted by `StdioAiAdapter::on_message` (`telegnosis-ai/src/stdio.rs`):
 
-`announce-seed` is **never** auto-sent: the CLI prints it and refuses to send.
+- `op`: always `"on_message"`.
+- `msg_id`: hex string of the message ID (16 bytes -> 32 hex chars).
+- `type`: numeric `msg_type` tag (`0x01` Beacon, `0x02` Capability, `0x03` Text,
+  `0x04` AiRequest, `0x05` AiResponse, `0x06` SeedAnnouncement, `0x07` Readout,
+  `0x08` Ack, `0x09` Error). Note CLI `cmd_listen` builds `AiInbound` from the
+  validated inner header.
+- `sender`: 16-character hex SHA-256 fingerprint8 of the verified sender public key
+  (never the secret key).
+- `text`: for `Text` messages, the decoded UTF-8 string; for `AiRequest`/`AiResponse`
+  in `telegnosis listen`, the decoded body from `parse_ai_payload`; otherwise `null`
+  (or `null` when populated directly by `telegnosis-ai` callers for non-text types).
+- `has_seed`: `true` when the inbound message carried a parsed FNS seed
+  (`SeedAnnouncement` in `listen`). `seed` coordinates themselves are not passed
+  over stdio; use the message content fields above and `has_seed`/`has_readout`.
+- `has_readout`: `true` when `msg_type` is `Readout` (`0x07`).
 
-## Rules
+## Response (one JSON line on child stdout, at most 1 MiB per line)
 
-- One request in → one response out (newline-delimited).
-- No identity material is ever passed to the AI. No secret keys.
-- The AI may not originate transmissions by itself. Autonomous transmission requires `ai.allow_transmission = true` (default: false) and an explicit operator action.
-- The AI must never pretend to be a different identity. The protocol's Ed25519 signatures are emitted by the Telegnosis Link node, not by the AI.
+Child must exit (or at least flush a complete newline-terminated line) within the
+timeout. If it prints a valid response line and then stays running, the adapter
+uses the line and terminates the child's process group. If it writes a complete
+line and exits 0 within 200ms, the line is used. If the direct child exits with a non-zero status, the adapter returns
+`AiError::Unavailable` after reaping.
+
+```json
+{ "decision": "reply_draft", "text": "Draft text shown to the operator only" }
+```
+
+Recognized `decision` strings (underscore names, NOT hyphenated):
+
+| `decision` | Behavior in `telegnosis listen` |
+|------------|--------------------------------|
+| `reply_draft` | Prints the draft text to operator stdout (control characters escaped for terminal safety). NEVER transmits. |
+| `announce_seed` | Prints a notice that AI requested a seed announcement; transmission is not performed. |
+| `reconstruct_seed` | Prints a notice that AI wants to reconstruct the observed seed. |
+| `escalate` | Prints an escalation notice. |
+| `ignore` | No output. |
+
+Optional `text` field is a string for `reply_draft`. Unknown `decision` values or
+invalid JSON return `AiError::BadResponse` and are printed as non-fatal `(AI error: ...)`
+lines by `listen`. The AI process never receives identity secret material and never
+originates transmissions by itself.

@@ -1277,3 +1277,337 @@ fn outbox_list_and_strict_empty_config_values() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn terminal_escape_and_control_chars_escaped_on_stdout() {
+    use telegnosis_node::Node;
+    let base = tmp_dir("ansi");
+    let dir_a = base.join("a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let cfg_a = write_udp_config(&dir_a, "127.0.0.1:39211", "127.0.0.1:39212", false);
+    init_node_in(&cfg_a);
+
+    let state_dir = dir_a.join("node");
+    let mut node = Node::open(&state_dir).unwrap();
+    let pk = node.identity().public;
+    let signer = telegnosis_protocol::Identity::generate();
+    let evil_text = "\u{1b}]52;c;Q0xJUEJPQVJE\u{7}\u{1b}[2Jspoof line\nforged msg_id: deadbeef";
+    let wire = telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Text,
+        evil_text.as_bytes().to_vec(),
+        &signer,
+        Some(pk),
+        0,
+        60_000,
+        1,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    node.handle_inbound(&wire).unwrap();
+    drop(node);
+
+    let msg_id = valid_msg_id(&wire);
+    let show = bin()
+        .args(["--config", &cfg_a, "messages", "show", &hex::encode(msg_id)])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    assert!(
+        !show.stdout.contains(&0x1bu8),
+        "raw ESC byte must NOT reach terminal"
+    );
+    assert!(
+        !show.stdout.contains(&0x07u8),
+        "raw BEL byte must NOT reach terminal"
+    );
+    let s = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        s.contains("forged msg_id: deadbeef")
+            && s.lines().all(|l| !l.starts_with("forged msg_id:")),
+        "embedded newline must be escaped so log headers cannot be forged: {s}"
+    );
+    assert!(
+        s.contains("\\u{1b}") || s.contains("\\x1b"),
+        "ESC shown as visible escape: {s}"
+    );
+
+    // Raw bytes preserved in inbox for programmatic consumers.
+    let st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(state_dir.join("state.json")).unwrap())
+            .unwrap();
+    let env_hex = st["inbox"][0]["envelope_hex"].as_str().unwrap();
+    let raw_env = telegnosis_protocol::decode_envelope(&hex::decode(env_hex).unwrap()).unwrap();
+    assert!(
+        raw_env.payload.windows(1).any(|w| w == [0x1b]),
+        "raw inbox envelope retains original bytes"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn send_seed_negative_compact_without_double_dash() {
+    let base = tmp_dir("negseed");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let recv_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    recv_sock
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let peer_addr = recv_sock.local_addr().unwrap().to_string();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local_b = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b = write_udp_config(&dir_b, &local_b, &peer_addr, true);
+    init_node_in(&cfg_b);
+
+    let neg = "-0.25,-0.1,1.5";
+    let out = bin()
+        .args([
+            "--config",
+            &cfg_b,
+            "send-seed",
+            "--to",
+            &hex::encode([0x33u8; 32]),
+            "--transport",
+            "satellite",
+            neg,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "negative compact seed without -- must parse: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Find the SeedAnnouncement among frames received (unfragmented small seed frame).
+    let mut buf = [0u8; 2048];
+    let mut found_seed = None;
+    for _ in 0..10 {
+        if let Ok((n, _)) = recv_sock.recv_from(&mut buf) {
+            if let Ok(env) = telegnosis_protocol::decode_envelope(&buf[..n]) {
+                if let Ok(ann) = telegnosis_protocol::parse_seed_announcement(&env.payload) {
+                    found_seed = Some(ann.seed);
+                    break;
+                }
+            }
+        }
+    }
+    let got_seed = found_seed.expect("receiver got SeedAnnouncement");
+    assert!((got_seed.cx - (-0.25)).abs() < 1e-9);
+    assert!((got_seed.cy - (-0.1)).abs() < 1e-9);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_stdio_contract_and_airequest_text_forwarded_to_script() {
+    use std::os::unix::fs::PermissionsExt;
+    use telegnosis_protocol::{build_ai_payload, MessageType};
+
+    let base = tmp_dir("ai-contract");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b_path = write_udp_config(&dir_b, &b_local, "127.0.0.1:9", false);
+    let captured_path = base.join("captured.jsonl");
+    let script_path = base.join("fake-ai.sh");
+    let script_body = format!(
+        "#!/bin/sh\ncat > \"{}\"\nprintf '{{\"decision\":\"ignore\"}}\\n'\n",
+        captured_path.to_str().unwrap()
+    );
+    std::fs::write(&script_path, script_body).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
+    cfg_v["ai"] = serde_json::json!({
+        "enabled": true,
+        "program": script_path.to_string_lossy().to_string(),
+        "allow_transmission": false
+    });
+    std::fs::write(&cfg_b_path, serde_json::to_string(&cfg_v).unwrap()).unwrap();
+    init_node_in(&cfg_b_path);
+    let pk_b: [u8; 32] = hex::decode(
+        std::fs::read_to_string(dir_b.join("node/identity.public"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+
+    let mut listener = bin()
+        .args([
+            "--config",
+            &cfg_b_path,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let payload = build_ai_payload("summarize this request body").unwrap();
+    let wire = telegnosis_protocol::build_message(
+        MessageType::AiRequest,
+        payload,
+        &telegnosis_protocol::Identity::generate(),
+        Some(pk_b),
+        0,
+        60_000,
+        1,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target: std::net::SocketAddr = b_local.parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        sock.send_to(&wire, target).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if listener.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    let st = listener.wait().unwrap();
+    assert!(
+        st.success(),
+        "AI listener --once should complete on valid AiRequest"
+    );
+    let captured = std::fs::read_to_string(&captured_path).expect("script captured stdin request");
+    let v: serde_json::Value = serde_json::from_str(captured.lines().next().unwrap()).unwrap();
+    assert_eq!(v["op"], "on_message");
+    assert_eq!(v["type"], 4);
+    assert_eq!(
+        v["text"], "summarize this request body",
+        "AiRequest body decoded into text field per docs/ai-stdio.md"
+    );
+    assert!(
+        v.get("msg_id").is_some()
+            && v.get("sender").is_some()
+            && v.get("has_seed").is_some()
+            && v.get("has_readout").is_some()
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ctrl_c_listener_exits_zero() {
+    let base = tmp_dir("sigint");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    // local port 0 rejected by validation now -> use free nonzero port
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b = write_udp_config(&dir_b, &b_local, "127.0.0.1:9", false);
+    init_node_in(&cfg_b);
+
+    let mut child = bin()
+        .args(["--config", &cfg_b, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let pid_str = child.id().to_string();
+    let kill_rc = std::process::Command::new("kill")
+        .args(["-INT", &pid_str])
+        .status()
+        .unwrap();
+    assert!(kill_rc.success());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(
+                st.success(),
+                "SIGINT graceful shutdown must exit 0, got {st}"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("listener did not exit within 5s after SIGINT");
+}
+
+#[cfg(all(target_os = "linux", feature = "serial"))]
+#[test]
+fn serial_hangup_link_closed_exits_nonzero() {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    let base = tmp_dir("serial-hup");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    // SAFETY: allocate PTY master/slave path via libc with owned File.
+    let (master, slave_path) = unsafe {
+        let mfd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        assert!(mfd >= 0);
+        let mf = File::from_raw_fd(mfd);
+        assert_eq!(libc::grantpt(mfd), 0);
+        assert_eq!(libc::unlockpt(mfd), 0);
+        let mut n: libc::c_int = 0;
+        assert_eq!(libc::ioctl(mfd, libc::TIOCGPTN, &mut n), 0);
+        (mf, format!("/dev/pts/{n}"))
+    };
+
+    let mut cfg_val: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(examples_dir().join("serial-radio.example.json")).unwrap(),
+    )
+    .unwrap();
+    cfg_val["dir"] = serde_json::json!(dir_b.join("node").to_string_lossy().to_string());
+    cfg_val["transports"]["radio"]["port"] = serde_json::json!(slave_path);
+    let cfg_p = cfg(&dir_b);
+    std::fs::write(&cfg_p, serde_json::to_string(&cfg_val).unwrap()).unwrap();
+    init_node_in(&cfg_p);
+
+    let mut child = bin()
+        .args([
+            "--config",
+            &cfg_p,
+            "listen",
+            "--transport",
+            "radio",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    drop(master); // close PTY master -> link hangup
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(
+                !st.success(),
+                "link hangup must exit non-zero to distinguish from Ctrl-C"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("serial hangup listener did not exit within 6s");
+}
+
+#[cfg(all(target_os = "linux", feature = "serial"))]
+fn examples_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+}

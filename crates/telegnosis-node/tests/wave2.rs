@@ -557,6 +557,19 @@ async fn single_attacker_owner_cannot_evict_victim_partial_group() {
     let alice = Identity::generate();
     let mallory = Identity::generate();
 
+    let inner = build_message(
+        MessageType::Text,
+        b"hi".to_vec(),
+        &alice,
+        Some(b.identity().public),
+        0,
+        60_000,
+        1,
+        now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    let inner_sid = decode_envelope(&inner).unwrap().header.session_id;
     let b_pub = b.identity().public;
     let mk_frag = |signer: &Identity, sid: u8, idx: u16, total: u16, chunk: &[u8]| -> Vec<u8> {
         let mut h = MessageHeader {
@@ -564,7 +577,11 @@ async fn single_attacker_owner_cannot_evict_victim_partial_group() {
             msg_type: MessageType::Text,
             flags: FLAG_FRAGMENT,
             msg_id: [sid; 16],
-            session_id: [sid; 8],
+            session_id: if signer.public == alice.public {
+                inner_sid
+            } else {
+                [sid; 8]
+            },
             seq: 1,
             sender: signer.public,
             dest: b_pub,
@@ -579,18 +596,6 @@ async fn single_attacker_owner_cannot_evict_victim_partial_group() {
     };
     // Alice sends index 0 of a real 2-fragment inner envelope (payload chunk arbitrary here since we test group survival;
     // deliver index 0 and index 1 chunks that form a valid inner wire).
-    let inner = build_message(
-        MessageType::Text,
-        b"hi".to_vec(),
-        &alice,
-        Some(b.identity().public),
-        0,
-        60_000,
-        1,
-        now_ms(),
-    )
-    .unwrap()
-    .to_wire_bytes();
     let mid = inner.len() / 2;
     b.handle_inbound(&mk_frag(&alice, 9, 0, 2, &inner[..mid]))
         .unwrap();

@@ -34,7 +34,7 @@ impl UdpTransport {
             peer,
             name: name.to_string(),
             mtu,
-            recv_buf: vec![0u8; mtu],
+            recv_buf: vec![0u8; mtu.saturating_add(1)],
         })
     }
 }
@@ -74,12 +74,19 @@ impl Transport for UdpTransport {
     }
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
-        let (n, _) = self
-            .socket
-            .recv_from(&mut self.recv_buf)
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        Ok(Some(self.recv_buf[..n].to_vec()))
+        loop {
+            let (n, _) = self
+                .socket
+                .recv_from(&mut self.recv_buf)
+                .await
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+            // recv_buf is mtu + 1 so any datagram larger than mtu reports n > mtu (never
+            // silently truncated into a shorter valid envelope prefix). Drop and keep receiving.
+            if n > self.mtu {
+                continue;
+            }
+            return Ok(Some(self.recv_buf[..n].to_vec()));
+        }
     }
 }
 
@@ -114,5 +121,80 @@ mod tests {
         .unwrap();
         let err = alice.send(&[0u8; 64]).await.unwrap_err();
         assert!(matches!(err, TransportError::Unavailable(_)));
+    }
+}
+
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversize_datagram_dropped_not_truncated_into_valid_prefix() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut tr = UdpTransport::bind("rx", target_addr, peer_addr, 256)
+            .await
+            .unwrap();
+        let raw_sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let oversize = vec![0xABu8; 306];
+        raw_sender.send_to(&oversize, target_addr).await.unwrap();
+        let got_oversize =
+            tokio::time::timeout(std::time::Duration::from_millis(200), tr.recv()).await;
+        assert!(
+            got_oversize.is_err(),
+            "oversize datagram must be dropped inside recv, not returned truncated"
+        );
+
+        let good = vec![0x42u8; 200];
+        raw_sender.send_to(&good, target_addr).await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), tr.recv())
+            .await
+            .expect("good datagram received")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, good);
+    }
+}
+
+#[cfg(test)]
+mod wave5_trunc_security_test {
+    use super::*;
+    use telegnosis_protocol::{build_message, now_ms, Identity, MessageType};
+
+    #[tokio::test]
+    async fn appending_tail_to_mtu_sized_signed_envelope_never_accepted() {
+        let id = Identity::generate();
+        let wire = build_message(
+            MessageType::Text,
+            vec![0x41u8; 70],
+            &id,
+            None,
+            0,
+            60_000,
+            1,
+            now_ms(),
+        )
+        .unwrap()
+        .to_wire_bytes();
+        assert_eq!(wire.len(), 256);
+        let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = probe.local_addr().unwrap();
+        drop(probe);
+        let mut tr = UdpTransport::bind("t", target, target, 256).await.unwrap();
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut datagram = wire.clone();
+        datagram.extend_from_slice(&[0x5Au8; 50]);
+        assert!(telegnosis_protocol::decode_envelope(&datagram).is_err());
+        sender.send_to(&datagram, target).await.unwrap();
+        let res = tokio::time::timeout(std::time::Duration::from_millis(200), tr.recv()).await;
+        assert!(
+            res.is_err(),
+            "truncation attack datagram must not yield envelope prefix"
+        );
     }
 }

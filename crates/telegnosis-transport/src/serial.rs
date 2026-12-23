@@ -39,6 +39,14 @@ impl<S: SerialIo> SerialTransport<S> {
         }
     }
 
+    fn effective_max_len(&self) -> usize {
+        if self.mtu == 0 {
+            MAX_SERIAL_FRAME
+        } else {
+            self.mtu.min(MAX_SERIAL_FRAME)
+        }
+    }
+
     fn len_at(&self, pos: usize) -> Option<usize> {
         if pos + 4 > self.rx.len() {
             return None;
@@ -64,7 +72,7 @@ impl<S: SerialIo> SerialTransport<S> {
             let Some(len) = self.len_at(pos) else {
                 return false;
             };
-            if len > MAX_SERIAL_FRAME || pos + 4 + len > self.rx.len() {
+            if len > self.effective_max_len() || pos + 4 + len > self.rx.len() {
                 return false;
             }
             pos += 4 + len;
@@ -78,7 +86,7 @@ impl<S: SerialIo> SerialTransport<S> {
         let limit = self.rx.len().saturating_sub(3).min(256);
         for i in 1..limit {
             if let Some(len) = self.len_at(i) {
-                if len <= MAX_SERIAL_FRAME && self.is_valid_chain_to_end(i) {
+                if len <= self.effective_max_len() && self.is_valid_chain_to_end(i) {
                     self.rx.drain(..i);
                     return true;
                 }
@@ -108,8 +116,12 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
     }
 
     async fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
-        if frame.len() > MAX_SERIAL_FRAME {
-            return Err(TransportError::Unavailable("serial frame too large".into()));
+        if frame.len() > self.effective_max_len() {
+            return Err(TransportError::Unavailable(format!(
+                "serial frame {}B exceeds configured mtu budget {}",
+                frame.len(),
+                self.effective_max_len()
+            )));
         }
         let mut buf = Vec::with_capacity(4 + frame.len());
         buf.extend_from_slice(&(frame.len() as u32).to_le_bytes());
@@ -129,7 +141,7 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
             while self.rx.len() >= 4 && popped < 256 {
                 let len =
                     u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]) as usize;
-                if len > MAX_SERIAL_FRAME {
+                if len > self.effective_max_len() {
                     if popped == 0 && self.resync_to_chain() {
                         continue;
                     }
@@ -599,7 +611,8 @@ mod pty_tests {
     fn open_pty() -> (File, String) {
         // SAFETY: POSIX PTY allocation ioctls with valid pointers/fds; returns owned fd wrapped in File.
         unsafe {
-            let master_fd: RawFd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            let master_fd: RawFd =
+                libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
             assert!(master_fd >= 0, "posix_openpt failed");
             let master = File::from_raw_fd(master_fd);
             assert_eq!(libc::grantpt(master_fd), 0, "grantpt failed");
@@ -679,5 +692,29 @@ mod overreport_tests {
             .expect("returns promptly")
             .expect_err("overreport error");
         assert!(matches!(err, TransportError::Io(_)));
+    }
+}
+
+#[cfg(test)]
+mod wave5_serial_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plausible_oversize_mtu_length_prefix_cannot_swallow_valid_frames() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        // Bogus plausible-under-65536 prefix of 60,000 bytes on a 256-byte MTU link.
+        modem_a.write_all(&60_000u32.to_le_bytes()).unwrap();
+        let mut sa = SerialTransport::new(modem_a, "a", 256);
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        sa.send(b"real valid frame").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(500), sb.recv())
+            .await
+            .expect("valid frame delivered promptly despite bogus 60000 prefix")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"real valid frame");
+
+        // send over configured mtu rejected cleanly.
+        assert!(sa.send(&[0u8; 300]).await.is_err());
     }
 }

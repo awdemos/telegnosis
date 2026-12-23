@@ -203,8 +203,22 @@ pub fn validate_received(
     if env.header.expires_ms == 0 || env.header.expires_ms <= now_ms {
         return Err(ProtocolError::Expired);
     }
+    if env.header.created_ms >= env.header.expires_ms {
+        return Err(ProtocolError::Malformed("created_ms must be < expires_ms"));
+    }
+    if env.header.flags & (FLAG_ENCRYPTED | FLAG_FRAGMENT) == (FLAG_ENCRYPTED | FLAG_FRAGMENT) {
+        return Err(ProtocolError::Malformed(
+            "conflicting encrypted/fragment flags",
+        ));
+    }
+    // Payload schema applies to complete plaintext messages (outer fragments carry fragment payloads
+    // and encrypted envelopes carry ciphertext, validated separately after reassembly/decryption).
+    if env.header.flags & (FLAG_ENCRYPTED | FLAG_FRAGMENT) == 0 {
+        validate_payload_schema(env.header.msg_type, &env.payload)?;
+    }
     if let Some(guard) = replay {
-        guard.check(env.header.msg_id, now_ms)?;
+        let key = scoped_msg_key(&env.header.sender, &env.header.msg_id);
+        guard.check(key, now_ms)?;
     }
     Ok((env.header, env.payload))
 }
