@@ -92,9 +92,7 @@ pub const ENCRYPTED_HEADER_LEN: usize = 1 + 32 + 12; // magic + ephemeral pubkey
 /// derived key predictable to an attacker who chose the key. Cheap defense
 /// against the small-subgroup attack; full mitigation would require
 /// validating the peer point itself, which x25519-dalek does not expose.
-fn ensure_shared_secret_is_not_low_order(
-    shared: &XSharedSecret,
-) -> Result<(), ProtocolError> {
+fn ensure_shared_secret_is_not_low_order(shared: &XSharedSecret) -> Result<(), ProtocolError> {
     if shared.as_bytes() == &[0u8; 32] {
         return Err(ProtocolError::Crypto(
             "X25519 shared secret is all zero — low-order peer key rejected".into(),

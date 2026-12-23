@@ -47,7 +47,7 @@ Golden vector (canonical):
 
 ## 3. Message envelope
 
-Header (96 bytes, all little-endian):
+Header (118 bytes, all little-endian):
 
 | Offset | Size | Field      | Type      |
 |--------|------|------------|-----------|
@@ -68,7 +68,7 @@ Header (96 bytes, all little-endian):
 | 118+len | 64 | signature | Ed25519 over header || payload |
 | 118+len+64 | 4 | CRC-32/IEEE | u32 |
 
-Total envelope ≤ MAX_ENVELOPE_LEN = 8192 bytes.
+Total envelope = 186 + payload_len bytes, ≤ MAX_ENVELOPE_LEN = 8192 bytes.
 
 Flags:
 - 0x01 ACK_REQUESTED — receiver SHOULD ack
@@ -84,25 +84,26 @@ Flags:
 | Text | 0x03 | UTF-8 bytes (≤ 4096) |
 | AI_Request | 0x04 | UTF-8 body (structured local request) |
 | AI_Response | 0x05 | UTF-8 body |
-| SeedAnnouncement | 0x06 | 24B seed || sampler_u8 || count u32 |
+| SeedAnnouncement | 0x06 | 24B seed \|\| sampler_u8 \|\| count u32 \|\| reserved u8 (encoder writes 30 bytes; parser accepts 29+) |
 | Readout | 0x07 | 24B seed || sampler_u8 || count u32 || quantized INT8[] |
 | Ack | 0x08 | msg_id [16] || status u8 |
 | Error | 0x09 | code u8 || UTF-8 body |
 
 ## 5. Fragmentation
 
-A message whose header+payload exceeds the transport MTU is split:
+Implemented in `telegnosis-protocol::fragment` and orchestrated by `telegnosis-node`. A signed envelope whose wire size (186 + payload_len bytes) exceeds `budget = min(transport MTU, max_frame_size)` is fragmented:
 
-- fragment_header = MAGIC(2) || version(1) || type(1) || flags(1) || reserved(1) || msg_id[16] || session_id[8] || fragment_index u16 || fragment_total u16
-- each fragment ≤ MTU - 4 (length prefix on serial, 4 bytes)
-- reassembly buffer bounded: MAX_FRAGMENTS = 64, MAX_REASSEMBLY_BUFFER = 8192
-- replay-guard seeded from persisted seen-IDs so replay protection survives restarts
-- `FRAGMENT` flag set on all fragments
+- The full original signed envelope wire bytes are split into chunks of at most `budget - 190` bytes (where 190 = 186 envelope overhead + 4 fragment header bytes).
+- Each fragment's payload is `fragment_index u16 LE || fragment_total u16 LE || chunk` (`fragment_payload` / `serialize_fragment`). Budgets of 190 bytes or less cannot carry a fragment and are rejected.
+- Each fragment is wrapped in its own signed outer envelope of the same `msg_type` with the `FRAGMENT` (0x02) flag set, the original `session_id`, a unique fragment `msg_id` (original `msg_id` with byte 0 XORed by `0xFF` and bytes 14..16 replaced by fragment index LE), and its own Ed25519 signature and CRC-32.
+- Fragments may arrive out of order; `Reassembler` (bounded reassembly, `MAX_FRAGMENTS = 64`, `MAX_REASSEMBLY_BUFFER = 8192` bytes) buffers chunks and returns the original envelope wire bytes once all fragments of the group are present.
+- The receiver validates each outer fragment (signature, expiry, outer fragment msg_id in replay guard) and then validates the reassembled inner envelope end to end (signature, expiry, original msg_id in replay guard, destination check). Duplicate outer fragment frames are rejected as replays without breaking reassembly.
+- Replay guard is seeded from persisted seen-IDs in `state.json` so replay protection survives restarts.
 
 ## 6. Validation rules (reject anything else)
 
 - magic, version, type known
-- header length = exactly HEADER_LEN (96)
+- header length = exactly HEADER_LEN (118)
 - payload_len within [0, 4096] and total ≤ 8192
 - CRC-32/IEEE over header||payload matches
 - Ed25519 signature verifies over header||payload
@@ -141,7 +142,7 @@ X25519 static + ephemeral, HKDF-SHA256 ("telegnosis-enc-v1"), ChaCha20-Poly1305,
 Length-prefixed frames over the serial wire:
 
 ```
-u32 LE length || u8 msg_type || bytes (≤ 65536)
+u32 LE length || envelope bytes (length ≤ 65536)
 ```
 
-`MAX_SERIAL_FRAME = 65536`. Real hardware is behind the `serial` feature (optional); the current default build ships the `FakeModem`/`FakeSerialPair` test pair only.
+`MAX_SERIAL_FRAME = 65536`. Real serial ports are behind the `serial` feature (optional in `telegnosis-transport`, also exposed by `telegnosis-cli`); the default build ships `SerialTransport` tested against `FakeModem` / `fake_modem_pair`. Serial framing is not covered by the envelope CRC until the complete envelope is decoded; CRC-32 and Ed25519 verification still run on every received envelope.

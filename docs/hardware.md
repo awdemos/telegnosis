@@ -13,11 +13,19 @@ Telegnosis Link transports data only. Physical modulation / transmission is hand
 
 ## Serial-based modems (radio, underwater acoustic, satellite terminal)
 
-Telegnosis Link speaks to a user-supplied modem via a serial port. The framing is length-prefixed:
+Telegnosis Link speaks to a user-supplied modem via a serial port. The framing is length-prefixed (there is no separate msg_type byte on the serial line; the envelope carries its own type):
 
 ```
-u32 LE length || u8 msg_type || bytes (≤ 65536)
+u32 LE length || envelope bytes (length ≤ 65536)
 ```
+
+Build the CLI with real serial port support using:
+
+```
+cargo build --release -p telegnosis-cli --features serial
+```
+
+This compiles `serialport` with `default-features = false` (no `libudev` requirement). The CLI opens `port` from the transport config at `baud` (default 9600) and passes length-prefixed envelopes through `SerialTransport`. Without `--features serial`, a serial transport config passes `config-validate` but `send`/`listen` refuse to open it and tell you to rebuild with `--features serial`.
 
 ### Radio transceiver / SDR modem
 
@@ -31,11 +39,11 @@ half-duplex with careful timing, ≤ 128 bytes per frame at low baud rates.
 
 ### Underwater / acoustic modem
 
-The acoustic modem handles the physical modulation (typically 2–20 kHz narrowband). Telegnosis Link assumes the serial port looks like a generic serial link: frames flow one-way or bidirectionally with bounded latency. It does not perform sonar-like ranging, carrier recovery, oder anything related to water physics.
+The acoustic modem handles the physical modulation (typically 2–20 kHz narrowband). Telegnosis Link assumes the serial port looks like a generic serial link: frames flow one-way or bidirectionally with bounded latency. It does not perform sonar-like ranging, carrier recovery, or anything related to water physics.
 
 ### Satellite terminal
 
-A satellite data terminal usually speaks UDP over the IP network. Telegnosis Link's recommended pattern is the `udp` transport, pointed at the terminal's local UDP interface. A serial-connected satellite modem also works: the serial adapter speaks the length-prefixed frame and the modem handles modulation.
+A satellite data terminal usually speaks UDP over the IP network. Telegnosis Link's recommended pattern is the `udp` transport, pointed at the terminal's local UDP interface. A serial-connected satellite modem also works when built with `--features serial`: the serial adapter speaks the length-prefixed frame and the modem handles modulation.
 
 ## UDP transport
 

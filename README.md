@@ -1,13 +1,15 @@
 # Telegnosis Link
 
-Experimental, offline-first, delay-tolerant communication system for exchanging
-compact messages and Fractal Neural Synthesis (FNS) model seeds between local
-and remote AI systems, including hypothetical AI entities across interstellar
-distances.
+Experimental, offline-first, delay-tolerant data link for exchanging compact
+messages and Fractal Neural Synthesis (FNS) model seeds over satellite terminals,
+radio, and serial links. It moves signed, optionally encrypted frames across
+high-latency and lossy paths using UDP or serial modem interfaces, while the
+connected equipment handles physical modulation and transmission.
 
-Telegnosis Link is communication software. It transports data. The connected
-equipment handles physical modulation and transmission. It is NOT a claim that
-extraterrestrial AI exists or that successful alien contact has been demonstrated.
+One application is the search for extraterrestrial life: Telegnosis Link can
+package compact messages and model seeds for interstellar transmission, or
+exchange them with remote AI systems where light-time delays rule out
+interactive protocols.
 
 ## Core concept
 
@@ -35,106 +37,122 @@ See `docs/interstellar-limitations.md`.
 
 ## Workspace layout
 
-Telegnosis Protocol — the wire protocol (`docs/protocol.md`). Telegnosis Link — the operator product (this workspace). The two share a name by design.
+Telegnosis Protocol is the wire protocol (`docs/protocol.md`). Telegnosis Link is the operator product (this workspace). All six crates below are workspace members.
 
 ```
-telegnosis-core       — FNS seeds, samplers, deterministic synthesis, INT8 quantization (no_std-compatible in principle)
-telegnosis-protocol   — versioned wire protocol, canonical binary serialization, framing, fragmentation, signatures, optional encryption, replay protection
-telegnosis-transport  — async transport trait + loopback, lossy-link simulation, UDP, serial adapters
-telegnosis-node       — persistent queues, sessions, peer state, retries, expiration, receive/send orchestration
-telegnosis-ai         — adapter interface for local AI processes (stdio, JSON lines)
-telegnosis-cli        — operator-facing command-line application
+telegnosis-core:      FNS seeds, samplers, deterministic synthesis, INT8 quantization
+telegnosis-protocol:  versioned binary wire protocol, framing, fragmentation, Ed25519 signatures, optional X25519/ChaCha20-Poly1305 encryption, replay guard
+telegnosis-transport: async transport trait + loopback, lossy-link simulation, UDP, serial adapters (real serial behind `serial` feature)
+telegnosis-node:      persistent identity and state, peers, inbox, bounded outbox retries, persisted replay guard, receive authz, rate limiting, MTU fragmentation/reassembly
+telegnosis-ai:        adapter interface for local AI processes (stdio, JSON lines; disabled by default)
+telegnosis-cli:       `telegnosis` command-line application
 ```
-
-> **Repository status (2026-12):** `telegnosis-node` and `telegnosis-cli` are
-> described above but not committed to this repository yet — the workspace
-> builds and tests the four crates that are present. The node-crate behaviors
-> (replay persistence, 0600 identity files, receive authz, rate limiting) are
-> design goals until that crate lands; do not treat them as shipped.
 
 ## Quickstart
 
+From the repository root (produces `./target/debug/telegnosis`):
+
 ```
 cargo build --workspace
-telegnosis init
-telegnosis config-validate
-telegnosis self-test
-telegnosis simulate-demo
+./target/debug/telegnosis self-test
+./target/debug/telegnosis simulate-demo
 ```
 
-(`cargo run -p telegnosis-cli -- ...` if the binary is not on PATH.)
+Put `target/debug` on `PATH` to run `telegnosis ...` directly, or use `cargo run -p telegnosis-cli -- ...`.
 
 ## First-time setup
 
-1. Copy an example config (e.g. `examples/loopback.json`) to `telegnosis-link.config.json` (or edit the path in your working directory).
-2. `telegnosis init` — generates an Ed25519 identity under the configured `dir` (mode 0600).
-3. `telegnosis config-validate` — checks the configuration.
-4. `telegnosis seed-generate` — produces a random seed.
-5. `telegnosis seed inspect <seed>` — prints coordinates, hex, and sampler.
-6. `telegnosis seed synthesize <seed>` — prints weights and digest for a sampler.
+1. Copy an example config (e.g. `cp examples/loopback.json telegnosis-link.config.json` in an empty working directory). Config resolution order: `--config <path>`, then `TELEGNOSIS_LINK_CONFIG`, then `./telegnosis-link.config.json`, then `$XDG_CONFIG_HOME/telegnosis-link/config.json` (or `~/.config/telegnosis-link/config.json`).
+2. `telegnosis init`: generates an Ed25519 identity under the configured `dir` (`identity.secret` mode 0600). Refuses to overwrite an existing identity.
+3. `telegnosis config-validate`: checks the configuration.
+4. `telegnosis seed-generate`: produces a random seed.
+5. `telegnosis seed inspect <seed>` (or `seed-inspect`): prints coordinates, 24-byte hex, and compact string.
+6. `telegnosis seed synthesize <seed>` (or `seed-synthesize`): synthesizes weights for a sampler and prints max weight, quantized byte count, and FNV-1a digest.
 
 ## Transmission safety
 
-- **Default: receive-only.** Transmission requires `transmission.allow_send = true` in the config file.
-- CLI sends are rate-limited via `transmission.rate_limit_per_minute` (and recorded via the config's `rate_limit_per_minute` / `max_frame_size`).
+- **Default: receive-only.** Transmission requires `transmission.allow_send = true` in the config file and an explicit `send-text` or `send-seed` command.
+- CLI sends enforce `transmission.rate_limit_per_minute` (sliding 60-second window, persisted across restarts). Frames larger than `transmission.max_frame_size` or the transport MTU are fragmented (up to 64 fragments per message).
+- Failed sends are stored in a bounded persistent outbox (256 entries, exponential backoff, 4 attempts by default before being marked `expired`). Outbox retries run on subsequent sends.
 - Operators are responsible for radio licensing, frequency authorization, satellite-provider rules, power limits, and applicable underwater-acoustic restrictions. Telegnosis Link implements no jamming, no interference, and no restriction bypass.
-- Autonomous AI-originated transmission is disabled by default. It requires `ai.allow_transmission = true` AND an explicit operator action.
+- AI adapters never hold identity keys and only emit drafts. AI-originated autonomous transmission is not implemented by the protocol layer.
 
-## Two-terminal demo
+## Two-terminal demo (UDP data link)
 
-Terminal A: `telegnosis listen --transport loopback`
-Terminal B: `telegnosis send-text --to <peer> --transport loopback "hello Telegnosis Link"`
+`loopback` and `lossy` are in-process simulators and do not connect two separate OS processes. Use `udp` (loopback IP addresses here, or a satellite terminal's UDP interface in a deployment):
 
-See `docs/operator-guide.md` for the full walkthrough.
+```
+cp examples/udp-node-a.json .
+cp examples/udp-node-b.json .
+telegnosis --config udp-node-a.json init
+telegnosis --config udp-node-b.json init
+```
+
+Read node A's 64-character public key from `udp-node-a/identity.public` (or the `init` output). Then:
+
+Terminal A:
+```
+telegnosis --config udp-node-a.json listen --transport udp --once
+```
+
+Terminal B (using A's public key from `udp-node-a/identity.public`):
+```
+telegnosis --config udp-node-b.json send-text --to <NODE_A_PUBLIC_KEY> --transport udp "hello Telegnosis Link"
+```
+
+A prints the received message and persists it. Inspect stored traffic on either node with `telegnosis --config udp-node-a.json messages list`, `telegnosis --config udp-node-a.json messages show <msg_id>`, and `telegnosis --config udp-node-a.json peers list`. These examples enable `allow_send: true` for localhost testing only.
+
+See `docs/operator-guide.md` for more detail.
 
 ## Wire protocol
 
 See `docs/protocol.md`. TL;DR:
 
 - Version 1, canonical binary (no JSON on the wire)
-- 96-byte header + payload (≤ 4096 bytes) + Ed25519 signature (64 bytes) + CRC-32/IEEE
-- A `seed` message (0x06) carries 24 bytes of seed + sampler u8 + count u32
-- A `readout` message (0x07) additionally carries INT8 weights
-- Fragmentation: `MAX_FRAGMENTS = 64`, bounded reassembly buffer (4096 bytes)
-- Replay protection (in-memory + persisted seen-IDs), replay across restarts
+- 118-byte header + payload (≤ 4096 bytes) + Ed25519 signature (64 bytes) + CRC-32/IEEE (4 bytes): 186 bytes of overhead per envelope
+- A `SeedAnnouncement` message (0x06) carries 24 bytes of seed + sampler u8 + count u32 (+ 1 reserved byte)
+- A `Readout` message (0x07) carries 24 bytes of seed + sampler u8 + count u32 + INT8 weights
+- Fragmentation splits the signed envelope across up to `MAX_FRAGMENTS = 64` outer envelopes so each fits `min(transport MTU, max_frame_size)`; reassembly buffer cap is 8192 bytes (`MAX_REASSEMBLY_BUFFER`)
+- Replay protection: bounded in-memory guard seeded from persisted seen-IDs, so replay protection survives restarts
 
 ## Hardware adapters
 
 | Adapter  | Status |
 |----------|--------|
-| Loopback | Working, tested |
-| Lossy simulator | Working, tested (configurable latency/jitter/loss/dup/corrupt/reorder) |
-| UDP | Working, tested on 127.0.0.1 |
-| Serial (radio/SDR, underwater acoustic, satellite) | Working against FakeModem; **real hardware NOT tested** |
+| Loopback | Working, tested (in-process pair only) |
+| Lossy simulator | Working, tested (configurable latency/jitter/loss/dup/corrupt/reorder; in-process pair only) |
+| UDP | Working, tested on 127.0.0.1 and two OS processes |
+| Serial (radio/SDR, underwater acoustic, satellite) | Framing tested against FakeModem; real port support compiles under `--features serial`; **physical hardware NOT tested** |
 
-Real serial adapters are behind the `serial` feature and are NOT yet shipped as a default. See `docs/hardware.md`.
+Real serial ports are enabled by `cargo build --release -p telegnosis-cli --features serial` (uses `serialport` without `libudev`). See `docs/hardware.md`.
 
-## What is NOT claimed
+## Scope and limitations
 
-- That Telegnosis Link demonstrates successful interstellar contact. It does not.
-- That a 24-byte seed encodes a complete trained model. It does not.
-- That a received message proves intent or sincerity. It proves authenticity of the signer.
-- That hardware was tested. It was not. Loopback, lossy, UDP and fake-serial are the tested paths.
-- That performance numbers in the original article are accurate. They are not verified in this project.
+- Interstellar or extraterrestrial exchange is an application scenario for a delay-tolerant data link, not a demonstrated result.
+- A 24-byte seed encodes three coordinates of an FNS sampler, not a complete trained model, vocabulary, or shared understanding.
+- A valid signature proves possession of the signing key, not the sender's intent or sincerity.
+- Software paths (loopback, lossy simulation, UDP on localhost, fake serial) are covered by tests. Physical radios, modems, and satellite terminals have not been tested with this software.
+- `docs/interstellar-limitations.md` documents link-budget overhead, timing, and model-encoding limits.
 
 ## Testing
 
 ```
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (45 tests):
+Test coverage (53 tests, all passing with default and `--all-features`):
 
-- FNS: 11 golden-vector tests (serialization, samplers, digests, golden seed)
-- Protocol: 14 tests (round trips, CRC, signatures, fragmentation, signatures, replay protection, malformed inputs)
-- Transport: 9 tests (loopback, lossy profile, UDP, serial framing)
-- Node: 4 tests (queues, persistence, restart survival, rate limits)
-- AI adapters: 3 tests (disabled, stdio protocol, ai-disabled behavior)
-- CLI: self-test command + integration test (`cargo test -p telegnosis-cli`)
+- Core / FNS (`telegnosis-core`): 11 tests (24-byte layout, compact string, samplers, determinism, golden digest)
+- Protocol (`telegnosis-protocol`): 16 tests (round trips, CRC, signatures, X25519/ChaCha20 encryption and low-order key rejection, fragmentation, replay, expiry)
+- Transport (`telegnosis-transport`): 9 tests (loopback, lossy profile, UDP, serial framing against FakeModem)
+- Node (`telegnosis-node`): 9 integration tests (0600 key files, overwrite refusal, restart persistence, replay across restarts, receive authz, rate limits across restarts, fragmented/reordered delivery, outbox retry and expiry, ACK validation)
+- AI adapters (`telegnosis-ai`): 3 tests (disabled, stdio protocol, bad program error)
+- CLI (`telegnosis-cli`): 5 integration tests (seed round trip, config validation, self-test, simulate-demo, two-process UDP send/listen with fragmentation plus receive-only and rate-limit checks)
 
 ## License
 
-MIT. No other license.
+See `LICENSE` (MIT + NO CLAUDE + NO OPENAI License, MITNCOAI-1.0).

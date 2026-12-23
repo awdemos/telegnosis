@@ -46,7 +46,7 @@ ISR, not a strategic warning system, and not an agent-to-agent trust boundary.
 ## Rate limiting and duty cycling
 
 - Default: send disabled.
-- Configured rate limits and max_frame_size are enforced by the CLI before sending.
+- Configured rate limits and max_frame_size are passed by the CLI to the node and enforced before sending (rate-limit timestamps are persisted across restarts).
 - The node's outbox is bounded (256 entries) and persisted.
 - duty_cycle_pct is recorded but not enforced by the protocol layer — see docs/operator-guide.md.
 

@@ -1,0 +1,19 @@
+[package]
+name = "telegnosis-node"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Telegnosis Link persistent node state, queues, peers, replay guard, and send/receive orchestration"
+
+[dependencies]
+telegnosis-core = { path = "../telegnosis-core" }
+telegnosis-protocol = { path = "../telegnosis-protocol" }
+telegnosis-transport = { path = "../telegnosis-transport" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt"] }

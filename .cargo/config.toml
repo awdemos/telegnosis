@@ -1,3 +1,2 @@
-# managed-by: awdemos-cargo-target-provision
 [build]
-target-dir = "/.cargo-targets/targets/telegnosis/main/target"
+target-dir = "target"

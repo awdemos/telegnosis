@@ -1,15 +1,12 @@
 [workspace]
 resolver = "2"
-# NOTE: crates/telegnosis-node (persistent queues, peer state, replay
-# persistence — the security-critical core) and crates/telegnosis-cli (which
-# depends on it) are not committed to this repository yet, so they are not
-# workspace members and the workspace builds without them. Re-add both to
-# `members` the moment the node crate lands in the tree.
 members = [
     "crates/telegnosis-core",
     "crates/telegnosis-protocol",
     "crates/telegnosis-transport",
+    "crates/telegnosis-node",
     "crates/telegnosis-ai",
+    "crates/telegnosis-cli",
 ]
 
 [workspace.dependencies]
