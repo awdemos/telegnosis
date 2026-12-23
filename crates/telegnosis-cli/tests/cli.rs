@@ -1697,3 +1697,155 @@ fn crate_manifest_licenses_match_root_license() {
         );
     }
 }
+
+#[test]
+fn pubkey_rejects_broken_explicit_config_instead_of_silent_fallback() {
+    let base = tmp_dir("pubkey-cfg-strict");
+    let default_init = bin().current_dir(&base).arg("init").output().unwrap();
+    assert!(default_init.status.success());
+
+    let broken = base.join("broken.json");
+    std::fs::write(&broken, "{\"version\":1, BROKEN").unwrap();
+    let broken_s = broken.to_string_lossy().to_string();
+    let out = bin()
+        .current_dir(&base)
+        .args(["--config", &broken_s, "pubkey"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "pubkey with broken explicit --config must fail, stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("public key:"));
+
+    let missing_s = base.join("missing.json").to_string_lossy().to_string();
+    let out2 = bin()
+        .current_dir(&base)
+        .args(["--config", &missing_s, "pubkey"])
+        .output()
+        .unwrap();
+    assert!(!out2.status.success());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn listen_with_slow_ai_never_blocks_sigint_or_inbound_acks() {
+    use std::os::unix::fs::PermissionsExt;
+    use telegnosis_protocol::{build_text_payload, MessageType, FLAG_ACK_REQUESTED};
+
+    let base = tmp_dir("slow-ai-listen");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock_local = sock.local_addr().unwrap().to_string();
+    let cfg_b_path = write_udp_config(&dir_b, &b_local, &sock_local, true);
+    let script_path = base.join("slow-ai.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh\nread line; sleep 15; printf '{\"decision\":\"ignore\"}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
+    cfg_v["ai"] = serde_json::json!({
+        "enabled": true,
+        "program": script_path.to_string_lossy().to_string(),
+        "allow_transmission": false
+    });
+    std::fs::write(&cfg_b_path, serde_json::to_string(&cfg_v).unwrap()).unwrap();
+    let pk_b_hex = init_node_in(&cfg_b_path);
+    let pk_b: [u8; 32] = hex::decode(pk_b_hex.trim()).unwrap().try_into().unwrap();
+
+    let mut child = bin()
+        .args([
+            "--config",
+            &cfg_b_path,
+            "listen",
+            "--transport",
+            "satellite",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    let sender_id = telegnosis_protocol::Identity::generate();
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(2_500)))
+        .unwrap();
+    let target: std::net::SocketAddr = b_local.parse().unwrap();
+
+    let send_text = |text: &str| {
+        let wire = telegnosis_protocol::build_message(
+            MessageType::Text,
+            build_text_payload(text),
+            &sender_id,
+            Some(pk_b),
+            FLAG_ACK_REQUESTED,
+            60_000,
+            1,
+            telegnosis_protocol::now_ms(),
+        )
+        .unwrap()
+        .to_wire_bytes();
+        sock.send_to(&wire, target).unwrap();
+    };
+
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(400)))
+        .unwrap();
+    let mut got_ack1 = false;
+    for _ in 0..8 {
+        send_text("first message");
+        let mut buf = [0u8; 4096];
+        if sock.recv_from(&mut buf).is_ok() {
+            got_ack1 = true;
+            break;
+        }
+    }
+    sock.set_read_timeout(Some(std::time::Duration::from_millis(2_500)))
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let t2 = std::time::Instant::now();
+    send_text("second message while ai busy");
+    let mut buf = [0u8; 4096];
+    let ack2_res = sock.recv_from(&mut buf);
+    let ack2_ms = t2.elapsed().as_millis();
+
+    let pid_str = child.id().to_string();
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", &pid_str])
+        .status();
+    let sig_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut exit_ok = false;
+    while std::time::Instant::now() < sig_deadline {
+        if let Some(st) = child.try_wait().unwrap() {
+            exit_ok = st.success();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(got_ack1, "initial ACK must arrive");
+    assert!(
+        ack2_res.is_ok(),
+        "second ACK must not be blocked by slow AI"
+    );
+    assert!(ack2_ms < 2_500, "second ACK took {ack2_ms}ms");
+    assert!(
+        exit_ok,
+        "SIGINT must stop listener within 3s despite slow AI"
+    );
+}

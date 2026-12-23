@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (138 tests on default features, 141 with `--all-features`; all passing):
+Test coverage (151 tests on default features, 154 with `--all-features`; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 30 tests (prior tests plus fallible `build_ack_payload` status bounds, AI 4,094-byte body cap, schema `MAX_PAYLOAD_LEN` guard, full-inner-hash fragment group prefixes)
-- Transport (`telegnosis-transport`): 17 default tests + 2 real PTY tests under `--all-features` (19 total with `--all-features`)
-- Node (`telegnosis-node`): 46 integration tests (prior tests plus `seq` cursor rollback on failed transactions with cross-handle uniqueness, legacy raw `seen_ids` migration via inbox sender to `replay_version: 2`, loaded outbox frame envelope validation, direct O(1)-depth serde Visitors vs stack bombs on 128KB threads with legacy array compat, hashed fragment group prefix separation of structured msg_ids, retry batch 500ms wall budget with unprocessed lease release)
-- AI adapters (`telegnosis-ai`): 10 tests (thread-free nonblocking Unix adapter and `setsid` escapee bounds)
-- CLI (`telegnosis-cli`): 23 default tests (24 with `--all-features` incl. serial hangup exit status; prior tests plus `pubkey` command recovery when `identity.public` missing, custom transport key label renders kind, all crate manifest licenses match root LICENSE)
+- Protocol (`telegnosis-protocol`): 34 tests (prior tests plus decrypted payload schema enforcement, `KNOWN_FLAGS_MASK` unknown-flag rejection, global-cap multi-group owner eviction, `add_fragment_with_meta` sibling metadata consistency)
+- Transport (`telegnosis-transport`): 19 default tests, 21 with `--all-features` (including plausible under-MTU bogus serial length prefix resync and loopback configured-MTU reporting)
+- Node (`telegnosis-node`): 50 integration tests (prior tests plus existing 0-byte `state.json` fail-closed on open-handle transactions, bounded ring-buffer state visitors and validated inbox load filtering, sibling outer fragment metadata and outer/inner `dest` consistency)
+- AI adapters (`telegnosis-ai`): 11 tests (thread-free nonblocking Unix adapter, `setsid` escapee bounds, non-zero child exit mapped to `AiError::Unavailable` on empty/partial stdout)
+- CLI (`telegnosis-cli`): 25 default tests (26 with `--all-features` incl. serial hangup exit status; prior tests plus strict `pubkey` config error handling and non-blocking single-flight background AI keeping ACKs and SIGINT responsive)
 
 ## License
 

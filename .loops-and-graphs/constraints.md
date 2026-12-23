@@ -173,3 +173,22 @@ This file records accepted constraints from adversarial review waves so later sp
 - CONSTRAINT: `build_ack_payload` returns `ProtocolResult<Vec<u8>>` and rejects status > 1 matching `parse_ack`; `build_ai_payload` enforces body <= `MAX_PAYLOAD_LEN - 2` (4094); `validate_payload_schema` enforces `payload.len() <= MAX_PAYLOAD_LEN`. `BadCrc` display string is `"CRC-32 mismatch"` (crc32fast IEEE, not CRC32C). All crate manifests use `license = "LicenseRef-MITNCOAI-1.0"` matching root LICENSE; transport description lists loopback, UDP, lossy sim, serial (no TCP). `render_transport_label` renders transport kind from config key (`udp (network)` etc., not `unknown` for custom keys). `telegnosis pubkey` prints own public key and fingerprint read-only even if `identity.public` missing.
   EVIDENCE: `pubkey_command_recovers_key_when_public_file_missing`, `custom_transport_key_label_renders_kind_not_unknown`, `crate_manifest_licenses_match_root_license`; Lane D verbatim docs verification (operator-guide config step, hardware MTU 256 default, protocol sampler wire IDs 1..4 and count clamps and ack_burst 8, interstellar fragment math example, ai-stdio error string).
   SCOPE: `telegnosis-protocol`, `telegnosis-cli`, all crate manifests, docs.
+- CONSTRAINT: `with_transaction_timeout` distinguishes missing `state.json` from an existing 0-byte file and fails closed with `state.json is empty` rather than resetting peers/inbox/outbox/replay and `seq`. `state.json` max size is 24 MiB; `PersistedState` vectors deserialize through bounded ring visitors (keeping newest within caps and filtering invalid inbox/outbox envelopes BEFORE ring eviction), `frames` capped at `MAX_FRAGMENTS` and `MAX_ENVELOPE_LEN` per frame, `seen_ids` capped at `REPLAY_CAPACITY`.
+  EVIDENCE: `existing_empty_state_json_fails_closed_in_open_handle_transactions`, `bogus_persisted_inbox_and_oversized_vectors_bounded_and_filtered`.
+  SCOPE: `telegnosis-node` persistence.
+
+- CONSTRAINT: `Reassembler` global `max_entries` pressure evicts oldest group of an owner holding >1 partial group before evicting lone-group owners. `add_fragment_with_meta` enforces identical `meta` (`(msg_type, session_id, dest)`) across siblings; Node fragment ingest passes outer meta and at completion requires outer `msg_type`/`session_id`/`dest` == inner values. Arbitrary consistent outer group_id prefixes remain accepted on wire.
+  EVIDENCE: `global_reassembly_cap_evicts_multi_group_owners_before_single_group_victim`, `fragment_with_meta_rejects_mismatched_sibling_metadata`, `fragment_sibling_outer_metadata_checked_without_corrupting_group`, `broadcast_outer_dest_cannot_wrap_unicast_inner`.
+  SCOPE: `telegnosis-protocol::Reassembler`, `telegnosis-node` fragment ingest.
+
+- CONSTRAINT: `validate_received` rejects flag bits outside `KNOWN_FLAGS_MASK` (`0x0F`); `decrypt_envelope_payload` runs `validate_payload_schema` on decrypted plaintext before returning.
+  EVIDENCE: `validate_received_rejects_undefined_flag_bits`, `decrypt_envelope_payload_enforces_plaintext_payload_schema`.
+  SCOPE: `telegnosis-protocol`.
+
+- CONSTRAINT: `SerialTransport::recv` runs `resync_to_chain` on plausible under-MTU partial prefixes (`len <= effective_max_len`, `rx.len() < 4+len`) when a complete frame chain to buffer end exists behind the bogus prefix, preventing bit-flipped plausible prefixes from stalling frames. `loopback_pair_with_mtu` honors configured MTU and CLI loopback passes `t.mtu`.
+  EVIDENCE: `plausible_under_mtu_bitflip_prefix_cannot_stall_valid_frames`, `loopback_with_mtu_reports_configured_mtu`.
+  SCOPE: `telegnosis-transport` serial/loopback, `telegnosis-cli` transport open.
+
+- CONSTRAINT: `telegnosis pubkey` uses `load_config_or_default` so explicit `--config`/env/broken configs error instead of silently falling back to `./telegnosis-node`. During non-`--once` `listen`, AI `on_message` runs on a single in-flight worker thread returning via `tokio::sync::oneshot` selected in main `select!` (never blocks recv, ACKs, retries, SIGINT; at most one AI call in flight; messages while busy skip AI). `--once` runs AI inline once before exit. `StdioAiAdapter` non-zero exit with empty or partial stdout returns `AiError::Unavailable`.
+  EVIDENCE: `pubkey_rejects_broken_explicit_config_instead_of_silent_fallback`, `listen_with_slow_ai_never_blocks_sigint_or_inbound_acks`, `nonzero_exit_with_empty_or_partial_stdout_maps_to_unavailable`, `ai_stdio_contract_and_airequest_text_forwarded_to_script`.
+  SCOPE: `telegnosis-cli` `listen`/`pubkey`, `telegnosis-ai` `stdio.rs`.

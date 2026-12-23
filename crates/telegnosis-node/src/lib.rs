@@ -49,7 +49,7 @@ const RATE_WINDOW_MS: u64 = 60_000;
 const CLAIM_LEASE_MS: u64 = 120_000;
 const MAX_RETRY_BATCH_ENTRIES: usize = 4;
 const MAX_RETRY_BATCH_FRAMES: usize = 64;
-const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STATE_FILE_BYTES: u64 = 24 * 1024 * 1024;
 const SEQ_BLOCK_SIZE: u32 = 64;
 const REACK_COOLDOWN_MS: u64 = 500;
 const DEFAULT_ACK_RATE_PER_MINUTE: u32 = 90;
@@ -198,14 +198,19 @@ pub struct SendOutcome {
 #[serde(default)]
 struct PersistedState {
     seq: u32,
+    #[serde(default, deserialize_with = "deserialize_peers")]
     peers: Vec<Peer>,
+    #[serde(default, deserialize_with = "deserialize_inbox")]
     inbox: Vec<InboxEntry>,
+    #[serde(default, deserialize_with = "deserialize_outbox")]
     outbox: Vec<OutboxEntry>,
-    #[serde(deserialize_with = "deserialize_seen_ids")]
+    #[serde(default, deserialize_with = "deserialize_seen_ids")]
     seen_ids: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_sent_ids")]
     sent_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_sent_dests")]
     sent_dests: Vec<(String, [u8; 32])>,
+    #[serde(default, deserialize_with = "deserialize_send_times")]
     send_times: Vec<u64>,
     #[serde(default)]
     replay_version: u32,
@@ -513,7 +518,8 @@ impl Node {
         let mut inbox_hex_bytes = 0usize;
         for e in state.inbox.into_iter().rev() {
             let l = e.envelope_hex.len();
-            if inbox.len() >= MAX_INBOX_ENTRIES
+            if !valid_loaded_inbox_entry(&e)
+                || inbox.len() >= MAX_INBOX_ENTRIES
                 || inbox_hex_bytes.saturating_add(l) > MAX_INBOX_HEX_BYTES
             {
                 break;
@@ -528,12 +534,7 @@ impl Node {
         let mut outbox_bytes = 0usize;
         for e in state.outbox.into_iter().rev() {
             let e_bytes: usize = e.frames.iter().map(|f| f.len()).sum();
-            if e.frames.is_empty()
-                || e.frames.len() > MAX_FRAGMENTS
-                || e.frames.iter().any(|f| {
-                    f.is_empty() || f.len() > MAX_ENVELOPE_LEN || decode_envelope(f).is_err()
-                })
-            {
+            if !valid_loaded_outbox_entry(&e) {
                 continue;
             }
             if outbox.len() >= MAX_OUTBOX_ENTRIES
@@ -606,11 +607,18 @@ impl Node {
         sweep_secret_tmp_files(&self.dir);
         let outcome = (|| {
             let state_path = self.dir.join("state.json");
-            let raw_before = if state_path.exists() {
+            let state_exists = state_path.exists();
+            let raw_before = if state_exists {
                 read_bounded(&state_path, MAX_STATE_FILE_BYTES)?
             } else {
                 Vec::new()
             };
+            if state_exists && raw_before.is_empty() {
+                return Err(NodeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "state.json is empty",
+                )));
+            }
             let loaded: PersistedState = if raw_before.is_empty() {
                 PersistedState::default()
             } else {
@@ -1182,18 +1190,25 @@ impl Node {
             let mut group_id = header.msg_id;
             group_id[14..16].copy_from_slice(&[0u8; 2]);
             let owner = fingerprint8(&header.sender);
-            match self
-                .reassembler
-                .add_fragment_for_owner(group_id, owner, frag.index, frag.total, frag.chunk, now)?
-            {
+            let outer_meta = (header.msg_type.to_u8(), header.session_id, header.dest);
+            match self.reassembler.add_fragment_with_meta(
+                group_id,
+                owner,
+                frag,
+                now,
+                Some(outer_meta),
+            )? {
                 Some(wire) => {
                     let (ih, ip) = validate_received(&wire, now, None)?;
                     if !ih.is_broadcast() && ih.dest != self.identity.public {
                         return Err(NodeError::UnauthorizedRecipient);
                     }
-                    if header.msg_type != ih.msg_type || header.session_id != ih.session_id {
+                    if header.msg_type != ih.msg_type
+                        || header.session_id != ih.session_id
+                        || header.dest != ih.dest
+                    {
                         return Err(ProtocolError::Malformed(
-                            "outer fragment msg_type/session_id mismatch with inner envelope",
+                            "outer fragment msg_type/session_id/dest mismatch with inner envelope",
                         )
                         .into());
                     }
@@ -1600,6 +1615,103 @@ fn serialize_frames<S: serde::Serializer>(frames: &[Vec<u8>], s: S) -> Result<S:
     seq.end()
 }
 
+fn valid_loaded_inbox_entry(e: &InboxEntry) -> bool {
+    if e.envelope_hex.is_empty() || e.envelope_hex.len() > MAX_ENVELOPE_LEN * 2 {
+        return false;
+    }
+    match hex::decode(&e.envelope_hex) {
+        Ok(bytes) => decode_envelope(&bytes).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn valid_loaded_outbox_entry(e: &OutboxEntry) -> bool {
+    !e.frames.is_empty()
+        && e.frames.len() <= MAX_FRAGMENTS
+        && e.frames
+            .iter()
+            .all(|f| !f.is_empty() && f.len() <= MAX_ENVELOPE_LEN && decode_envelope(f).is_ok())
+}
+
+fn deserialize_ring_vec<'de, D, T>(
+    d: D,
+    cap: usize,
+    keep: &dyn Fn(&T) -> bool,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct RingV<'a, T> {
+        cap: usize,
+        keep: &'a dyn Fn(&T) -> bool,
+        _marker: std::marker::PhantomData<T>,
+    }
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for RingV<'_, T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("bounded sequence")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut q: std::collections::VecDeque<T> = std::collections::VecDeque::new();
+            while let Some(item) = seq.next_element::<T>()? {
+                if !(self.keep)(&item) || self.cap == 0 {
+                    continue;
+                }
+                if q.len() == self.cap {
+                    q.pop_front();
+                }
+                q.push_back(item);
+            }
+            Ok(q.into_iter().collect())
+        }
+    }
+    d.deserialize_seq(RingV {
+        cap,
+        keep,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+fn deserialize_peers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Peer>, D::Error> {
+    deserialize_ring_vec(d, MAX_PEERS * 8, &|p: &Peer| {
+        p.name.as_deref().map(|s| s.len() <= 256).unwrap_or(true)
+    })
+}
+
+fn deserialize_inbox<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<InboxEntry>, D::Error> {
+    deserialize_ring_vec(d, MAX_INBOX_ENTRIES, &|e: &InboxEntry| {
+        valid_loaded_inbox_entry(e)
+    })
+}
+
+fn deserialize_outbox<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<OutboxEntry>, D::Error> {
+    deserialize_ring_vec(d, MAX_OUTBOX_ENTRIES, &|e: &OutboxEntry| {
+        valid_loaded_outbox_entry(e)
+    })
+}
+
+fn deserialize_sent_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    deserialize_ring_vec(d, MAX_SENT_IDS * 4, &|s: &String| s.len() <= 64)
+}
+
+fn deserialize_sent_dests<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<(String, [u8; 32])>, D::Error> {
+    deserialize_ring_vec(d, MAX_SENT_IDS * 4, &|(s, _): &(String, [u8; 32])| {
+        s.len() <= 64
+    })
+}
+
+fn deserialize_send_times<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    deserialize_ring_vec(d, 4_096, &|_: &u64| true)
+}
+
 fn deserialize_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
     struct FrameElem(Vec<u8>);
     impl<'de> Deserialize<'de> for FrameElem {
@@ -1611,6 +1723,9 @@ fn deserialize_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<
                     f.write_str("hex string or array of bytes for a frame")
                 }
                 fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    if v.is_empty() || v.len() > MAX_ENVELOPE_LEN * 2 {
+                        return Ok(FrameElem(Vec::new()));
+                    }
                     hex::decode(v).map(FrameElem).map_err(E::custom)
                 }
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -1618,8 +1733,16 @@ fn deserialize_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<
                     mut seq: A,
                 ) -> Result<Self::Value, A::Error> {
                     let mut bytes = Vec::new();
+                    let mut overflow = false;
                     while let Some(b) = seq.next_element::<u8>()? {
-                        bytes.push(b);
+                        if bytes.len() < MAX_ENVELOPE_LEN {
+                            bytes.push(b);
+                        } else {
+                            overflow = true;
+                        }
+                    }
+                    if overflow {
+                        return Ok(FrameElem(Vec::new()));
                     }
                     Ok(FrameElem(bytes))
                 }
@@ -1638,11 +1761,23 @@ fn deserialize_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<
             self,
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
+            let mut out: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+            let mut overflow = false;
             while let Some(fe) = seq.next_element::<FrameElem>()? {
-                out.push(fe.0);
+                if fe.0.is_empty() {
+                    overflow = true;
+                    continue;
+                }
+                if out.len() < MAX_FRAGMENTS {
+                    out.push_back(fe.0);
+                } else {
+                    overflow = true;
+                }
             }
-            Ok(out)
+            if overflow {
+                return Ok(Vec::new());
+            }
+            Ok(out.into_iter().collect())
         }
     }
 
@@ -1660,6 +1795,9 @@ fn deserialize_seen_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<St
                     f.write_str("hex string or [hex, timestamp] pair")
                 }
                 fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    if v.len() > 64 {
+                        return Ok(SeenElem(String::new()));
+                    }
                     Ok(SeenElem(v.to_string()))
                 }
                 fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -1671,6 +1809,9 @@ fn deserialize_seen_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<St
                         .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
                     if let Some(ts) = seq.next_element::<u64>()? {
                         let _ = ts;
+                    }
+                    if h.len() > 64 {
+                        return Ok(SeenElem(String::new()));
                     }
                     Ok(SeenElem(h))
                 }
@@ -1689,11 +1830,17 @@ fn deserialize_seen_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<St
             self,
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut out = Vec::new();
+            let mut out: std::collections::VecDeque<String> = std::collections::VecDeque::new();
             while let Some(se) = seq.next_element::<SeenElem>()? {
-                out.push(se.0);
+                if se.0.is_empty() {
+                    continue;
+                }
+                if out.len() == REPLAY_CAPACITY {
+                    out.pop_front();
+                }
+                out.push_back(se.0);
             }
-            Ok(out)
+            Ok(out.into_iter().collect())
         }
     }
 

@@ -17,12 +17,12 @@ pub use crypto::{
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use fragment::{
-    fragment_payload, parse_fragment, serialize_fragment, Fragment, Reassembler, MAX_FRAGMENTS,
-    MAX_REASSEMBLY_BUFFER,
+    fragment_payload, parse_fragment, serialize_fragment, Fragment, FragmentMeta, Reassembler,
+    MAX_FRAGMENTS, MAX_REASSEMBLY_BUFFER,
 };
 pub use message::{
     MessageHeader, MessageType, FLAG_ACK_REQUESTED, FLAG_ENCRYPTED, FLAG_FRAGMENT, FLAG_RETRANSMIT,
-    HEADER_LEN, MAX_ENVELOPE_LEN, MAX_PAYLOAD_LEN, PROTOCOL_VERSION,
+    HEADER_LEN, KNOWN_FLAGS_MASK, MAX_ENVELOPE_LEN, MAX_PAYLOAD_LEN, PROTOCOL_VERSION,
 };
 pub use payload::{
     build_ack_payload, build_ai_payload, build_beacon_payload, build_error_payload,
@@ -219,6 +219,9 @@ pub fn validate_received(
             "conflicting encrypted/fragment flags",
         ));
     }
+    if env.header.flags & !KNOWN_FLAGS_MASK != 0 {
+        return Err(ProtocolError::Malformed("undefined flag bits set"));
+    }
     // Payload schema applies to complete plaintext messages (outer fragments carry fragment payloads
     // and encrypted envelopes carry ciphertext, validated separately after reassembly/decryption).
     if env.header.flags & (FLAG_ENCRYPTED | FLAG_FRAGMENT) == 0 {
@@ -303,7 +306,9 @@ pub fn decrypt_envelope_payload(
     let now = now_ms();
     validate_received(&wire, now, None)?;
     let aad = envelope_aead_aad(&msg.header);
-    crypto::decrypt_payload_aad(self_x25519_secret, &msg.payload, &aad)
+    let pt = crypto::decrypt_payload_aad(self_x25519_secret, &msg.payload, &aad)?;
+    validate_payload_schema(msg.header.msg_type, &pt)?;
+    Ok(pt)
 }
 
 #[cfg(test)]

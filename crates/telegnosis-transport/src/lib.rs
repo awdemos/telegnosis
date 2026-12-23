@@ -9,7 +9,7 @@ pub mod lossy;
 pub mod serial;
 pub mod udp;
 
-pub use loopback::{loopback_pair, LoopbackTransport};
+pub use loopback::{loopback_pair, loopback_pair_with_mtu, LoopbackTransport};
 pub use lossy::{lossy_pair, LossyConfig, LossySimulator};
 pub use serial::{FakeModem, SerialIo, SerialTransport};
 pub use udp::UdpTransport;

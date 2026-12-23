@@ -101,6 +101,8 @@ Create a small stdio program (e.g. a Python script) that:
 
 The AI **never** originates transmissions by itself. Only drafts/notices are printed for the operator; autonomous AI transmission is not implemented by the protocol or CLI. `ai.allow_transmission` is accepted in config (default false) for forward compatibility but does not enable AI sends.
 
+During long-running `telegnosis listen` (without `--once`), AI calls run on a single background worker at a time so a slow adapter never delays receiving, ACKs, outbox retries, or Ctrl-C shutdown. Messages that arrive while an AI call is still running are still received, stored, and ACKed normally, but skip AI draft analysis. With `--once` and AI enabled, the listener runs the AI adapter once inline on the first delivered message before exiting.
+
 See `docs/ai-stdio.md` for the wire contract.
 
 ## Restarting safely

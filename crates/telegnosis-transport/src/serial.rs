@@ -154,6 +154,10 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                     self.rx.drain(..4 + len);
                     return Ok(Some(frame));
                 }
+                if self.rx.len() > 4 && self.resync_to_chain() {
+                    popped += 1;
+                    continue;
+                }
                 break;
             }
             while self.rx.len() > MAX_SERIAL_FRAME + 4096 {
@@ -716,5 +720,37 @@ mod wave5_serial_tests {
 
         // send over configured mtu rejected cleanly.
         assert!(sa.send(&[0u8; 300]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn plausible_under_mtu_bitflip_prefix_cannot_stall_valid_frames() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        // 150 ^ 0x40 = 214: a single-bit flip of a plausible frame length below MTU 256.
+        modem_a.write_all(&214u32.to_le_bytes()).unwrap();
+        let mut sa = SerialTransport::new(modem_a, "a", 256);
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        sa.send(b"hello world").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(500), sb.recv())
+            .await
+            .expect("under-MTU bogus prefix must not stall valid frames behind it")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"hello world");
+
+        let (mut modem_c, modem_d) = fake_modem_pair();
+        modem_c.write_all(&200u32.to_le_bytes()).unwrap();
+        let mut sc = SerialTransport::new(modem_c, "c", 256);
+        let mut sd = SerialTransport::new(modem_d, "d", 256);
+        for i in 0..5u8 {
+            sc.send(&[b'a' + i; 6]).await.unwrap();
+        }
+        for i in 0..5u8 {
+            let got = tokio::time::timeout(std::time::Duration::from_millis(500), sd.recv())
+                .await
+                .expect("chain of valid frames behind bogus prefix delivered")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, vec![b'a' + i; 6]);
+        }
     }
 }

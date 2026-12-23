@@ -12,18 +12,27 @@ pub struct LoopbackTransport {
 }
 
 pub fn loopback_pair(a_name: &str, b_name: &str) -> (LoopbackTransport, LoopbackTransport) {
+    loopback_pair_with_mtu(a_name, b_name, 512)
+}
+
+pub fn loopback_pair_with_mtu(
+    a_name: &str,
+    b_name: &str,
+    mtu: usize,
+) -> (LoopbackTransport, LoopbackTransport) {
+    let mtu = mtu.max(1);
     let (tx_a_to_b, rx_b) = mpsc::unbounded_channel();
     let (tx_b_to_a, rx_a) = mpsc::unbounded_channel();
     (
         LoopbackTransport {
             name: a_name.to_string(),
-            mtu: 512,
+            mtu,
             peer_tx: tx_a_to_b,
             self_rx: rx_a,
         },
         LoopbackTransport {
             name: b_name.to_string(),
-            mtu: 512,
+            mtu,
             peer_tx: tx_b_to_a,
             self_rx: rx_b,
         },
@@ -83,5 +92,14 @@ mod tests {
         b.send(b"b->a").await.unwrap();
         assert_eq!(b.recv().await.unwrap().unwrap(), b"a->b");
         assert_eq!(a.recv().await.unwrap().unwrap(), b"b->a");
+    }
+
+    #[tokio::test]
+    async fn loopback_with_mtu_reports_configured_mtu() {
+        let (a, b) = loopback_pair_with_mtu("a", "b", 300);
+        assert_eq!(a.info().mtu, 300);
+        assert_eq!(b.info().mtu, 300);
+        assert_eq!(a.mtu().await, 300);
+        assert_eq!(b.mtu().await, 300);
     }
 }
