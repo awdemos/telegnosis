@@ -72,6 +72,20 @@ pub fn verify(
 }
 
 /// A non-cryptographic SHA-256 fingerprint of a public key (first 8 bytes).
+/// Domain-separated 16-byte replay/dedup key scoped to a sender identity.
+/// Prevents a cross-sender copy of a public `msg_id` from shadowing another sender's message.
+pub fn scoped_msg_key(sender: &[u8; 32], msg_id: &[u8; 16]) -> [u8; 16] {
+    use sha2::Digest;
+    let mut hasher = Sha256::new();
+    hasher.update(b"telegnosis-replay-scope-v1");
+    hasher.update(sender);
+    hasher.update(msg_id);
+    let out = hasher.finalize();
+    let mut k = [0u8; 16];
+    k.copy_from_slice(&out[..16]);
+    k
+}
+
 pub fn fingerprint8(public: &[u8; 32]) -> [u8; 8] {
     use sha2::Digest;
     let mut hasher = Sha256::new();

@@ -92,6 +92,7 @@ pub struct Reassembler {
     max_groups_per_owner: usize,
     buffered_bytes: usize,
     max_total_bytes: usize,
+    next_order: u64,
 }
 
 impl Default for Reassembler {
@@ -104,6 +105,7 @@ struct ReassemblyState {
     total: u16,
     chunks: Vec<Option<Vec<u8>>>,
     created_ms: u64,
+    order: u64,
     byte_len: usize,
 }
 
@@ -116,6 +118,7 @@ impl Reassembler {
             max_groups_per_owner: DEFAULT_MAX_GROUPS_PER_OWNER.min(entries).max(1),
             buffered_bytes: 0,
             max_total_bytes: entries.saturating_mul(MAX_REASSEMBLY_BUFFER),
+            next_order: 0,
         }
     }
 
@@ -182,7 +185,7 @@ impl Reassembler {
                     .in_progress
                     .iter()
                     .filter(|((o, _), _)| o == &owner)
-                    .min_by_key(|(_, s)| s.created_ms)
+                    .min_by_key(|(_, s)| (s.created_ms, s.order))
                     .map(|(k, _)| *k);
                 match oldest_for_owner {
                     Some(k) => {
@@ -195,7 +198,7 @@ impl Reassembler {
                 if let Some(oldest) = self
                     .in_progress
                     .iter()
-                    .min_by_key(|(_, s)| s.created_ms)
+                    .min_by_key(|(_, s)| (s.created_ms, s.order))
                     .map(|(k, _)| *k)
                 {
                     self.remove_group(&oldest);
@@ -203,12 +206,15 @@ impl Reassembler {
             }
             let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
             chunks.resize_with(total as usize, || None);
+            let order = self.next_order;
+            self.next_order = self.next_order.wrapping_add(1);
             self.in_progress.insert(
                 key,
                 ReassemblyState {
                     total,
                     chunks,
                     created_ms: now_ms,
+                    order,
                     byte_len: 0,
                 },
             );

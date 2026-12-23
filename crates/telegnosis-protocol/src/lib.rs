@@ -11,7 +11,9 @@ pub mod message;
 pub mod payload;
 
 pub use codec::{crc32, decode_envelope, encode_envelope, Envelope};
-pub use crypto::{decrypt_payload, encrypt_payload, fingerprint8, sign_identity, verify, Identity};
+pub use crypto::{
+    decrypt_payload, encrypt_payload, fingerprint8, scoped_msg_key, sign_identity, verify, Identity,
+};
 pub use error::{ProtocolError, ProtocolResult};
 pub use fragment::{
     fragment_payload, parse_fragment, serialize_fragment, Fragment, Reassembler, MAX_FRAGMENTS,

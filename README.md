@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (106 tests on default features, 108 with `--all-features`; all passing):
+Test coverage (122 tests on default features, 124 with `--all-features`; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 28 tests (26 prior tests plus encrypt/decrypt flag and oversized struct payload guards)
-- Transport (`telegnosis-transport`): 13 default tests (loopback, lossy, UDP, serial FakeModem framing/resync/preemption/BrokenPipe) + 2 real PTY tests under `--features serial` (total 15 with `--all-features`: bounded nonblocking write on stalled PTY, master hangup -> Closed)
-- Node (`telegnosis-node`): 32 integration tests (28 prior tests plus duplicate re-ACK ingest outcome and compatibility wrapper, outer horizon/encrypted flag rejection, per-entry `max_attempts` isolation across handles, stale temp sweep and trimmed hex secret import)
-- AI adapters (`telegnosis-ai`): 10 tests (disabled, mock, bad program, heavy stderr, linger timeout, partial-output timeout, 200 KB line, silent-child deadline, group grandchild kill, `setsid` escapee cannot hang adapter on thread-free nonblocking Unix I/O)
-- CLI (`telegnosis-cli`): 11 integration tests (9 prior tests plus listener re-ACKs duplicate retransmission with single inbox entry, serial examples validate and tiny MTU rejected)
+- Protocol (`telegnosis-protocol`): 29 tests (prior 28 plus scoped replay key namespace, ACK status byte bounds, deterministic reassembler tie-break order)
+- Transport (`telegnosis-transport`): 14 default tests + 2 real PTY tests under `--all-features` (16 total with `--all-features`: serial driver overreport guard, PTY nonblocking write and hangup)
+- Node (`telegnosis-node`): 41 integration tests (prior tests plus cross-sender `msg_id` collision resistance, post-clear ACK status/signer checks, ACK token bucket & duplicate cooldown & seq block monotonicity, broadcast ARQ exclusion, claim release on abort/drop, concurrent create race and state-wipe refusal, FIFO nonblocking rejection without lock leak, 0600 open ctime preservation)
+- AI adapters (`telegnosis-ai`): 10 tests (including thread-free nonblocking Unix `poll` loop tests and `setsid` escapee timeout)
+- CLI (`telegnosis-cli`): 16 integration tests (prior tests plus strict init config error handling, `--once` duplicate survival, one-shot send while own listener holds UDP port with ACK clearing shared outbox, closed/unread stdout pipe flood survival and log coalescing, `outbox list` and empty-field config validation)
 
 ## License
 

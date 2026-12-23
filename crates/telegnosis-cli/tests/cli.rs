@@ -836,3 +836,444 @@ fn serial_example_configs_validate_and_tiny_mtu_rejected() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn init_strict_config_errors_and_clean_default_fallback() {
+    let base = tmp_dir("init-cfg");
+    let sub1 = base.join("explicit-missing");
+    std::fs::create_dir_all(&sub1).unwrap();
+    let missing_cfg = sub1.join("nope.json");
+    let out1 = bin()
+        .current_dir(&sub1)
+        .env_remove("TELEGNOSIS_LINK_CONFIG")
+        .args(["--config", missing_cfg.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(
+        !out1.status.success(),
+        "explicit missing config must fail init"
+    );
+    assert!(
+        !sub1.join("telegnosis-node").exists(),
+        "must not create fallback dir on error"
+    );
+
+    let bad_cfg = sub1.join("bad.json");
+    std::fs::write(&bad_cfg, "{not valid json").unwrap();
+    let out2 = bin()
+        .current_dir(&sub1)
+        .env_remove("TELEGNOSIS_LINK_CONFIG")
+        .args(["--config", bad_cfg.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(
+        !out2.status.success(),
+        "malformed explicit config must fail init"
+    );
+    assert!(!sub1.join("telegnosis-node").exists());
+
+    // Invalid version config with valid JSON rejected too.
+    let v2_cfg = sub1.join("v2.json");
+    std::fs::write(
+        &v2_cfg,
+        serde_json::json!({"version": 2, "dir": "custom-dir"}).to_string(),
+    )
+    .unwrap();
+    let out3 = bin()
+        .current_dir(&sub1)
+        .env_remove("TELEGNOSIS_LINK_CONFIG")
+        .args(["--config", v2_cfg.to_str().unwrap(), "keys-generate"])
+        .output()
+        .unwrap();
+    assert!(
+        !out3.status.success(),
+        "version 2 config must fail keys-generate"
+    );
+    assert!(!sub1.join("custom-dir").exists());
+
+    // No config anywhere in clean CWD -> fallback default init works.
+    let sub2 = base.join("no-config");
+    std::fs::create_dir_all(&sub2).unwrap();
+    let out4 = bin()
+        .current_dir(&sub2)
+        .env_remove("TELEGNOSIS_LINK_CONFIG")
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(
+        out4.status.success(),
+        "default init without config should succeed: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    assert!(sub2.join("telegnosis-node/identity.secret").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn listen_once_survives_duplicate_until_new_message() {
+    let base = tmp_dir("once-dup");
+    let dir_b = base.join("b");
+    let dir_a = base.join("a");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&dir_a).unwrap();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b = write_udp_config(&dir_b, &b_addr, "127.0.0.1:9", true);
+    init_node_in(&cfg_b);
+    let pk_b: [u8; 32] = hex::decode(
+        std::fs::read_to_string(dir_b.join("node/identity.public"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+
+    let signer = telegnosis_protocol::Identity::generate();
+    let mk_wire = |text: &str, seq: u32| {
+        telegnosis_protocol::build_message(
+            telegnosis_protocol::MessageType::Text,
+            text.as_bytes().to_vec(),
+            &signer,
+            Some(pk_b),
+            0,
+            60_000,
+            seq,
+            telegnosis_protocol::now_ms(),
+        )
+        .unwrap()
+        .to_wire_bytes()
+    };
+    let w1 = mk_wire("first original message", 1);
+    let target: std::net::SocketAddr = b_addr.parse().unwrap();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    // Deliver M once with a --once listener -> inbox now has 1 and replay guard knows M.
+    let mut l1 = bin()
+        .args([
+            "--config",
+            &cfg_b,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..30 {
+        sock.send_to(&w1, target).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        if l1.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        l1.wait().unwrap().code(),
+        Some(0),
+        "first listener delivered once"
+    );
+
+    // Start second --once listener; replay M -> must re-ACK? flags 0 so no ack, must STAY ALIVE.
+    let mut l2 = bin()
+        .args([
+            "--config",
+            &cfg_b,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    for _ in 0..4 {
+        sock.send_to(&w1, target).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        l2.try_wait().unwrap().is_none(),
+        "listen --once must NOT exit on duplicate replay"
+    );
+
+    // Now send genuinely NEW message -> listener exits 0 with new text.
+    let w2 = mk_wire("brand new message after dup", 2);
+    for _ in 0..30 {
+        sock.send_to(&w2, target).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if l2.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    let out = l2.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("brand new message after dup"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn send_text_while_own_listener_holds_port_and_acks_clear_shared_outbox() {
+    let base = tmp_dir("live-send");
+    let a_dir = base.join("a");
+    let b_dir = base.join("b");
+    std::fs::create_dir_all(&a_dir).unwrap();
+    std::fs::create_dir_all(&b_dir).unwrap();
+
+    let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_a = s1.local_addr().unwrap().to_string();
+    let addr_b = s2.local_addr().unwrap().to_string();
+    drop(s1);
+    drop(s2);
+
+    let cfg_a = write_udp_config(&a_dir, &addr_a, &addr_b, true);
+    let cfg_b = write_udp_config(&b_dir, &addr_b, &addr_a, true);
+    init_node_in(&cfg_a);
+    init_node_in(&cfg_b);
+    let pk_b = std::fs::read_to_string(b_dir.join("node/identity.public"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let mut la = bin()
+        .args(["--config", &cfg_a, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lb = bin()
+        .args(["--config", &cfg_b, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // While A's listener holds A's fixed UDP local port, send from A's config -> must succeed.
+    let send_out = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "send-text",
+            "--to",
+            &pk_b,
+            "--transport",
+            "satellite",
+            "live bidirectional send",
+        ])
+        .output()
+        .unwrap();
+    let rc = send_out.status.success();
+    if !rc {
+        let _ = la.kill();
+        let _ = lb.kill();
+        let _ = la.wait();
+        let _ = lb.wait();
+        panic!(
+            "send-text while own listener runs failed: {}",
+            String::from_utf8_lossy(&send_out.stderr)
+        );
+    }
+
+    // B receives and ACKs; ACK reaches A's listener on A's fixed local port -> clears A's shared outbox.
+    let state_a_path = a_dir.join("node/state.json");
+    let mut cleared = false;
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(raw) = std::fs::read_to_string(&state_a_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v["outbox"]
+                    .as_array()
+                    .map(|a| a.is_empty())
+                    .unwrap_or(false)
+                {
+                    cleared = true;
+                    break;
+                }
+            }
+        }
+    }
+    let _ = la.kill();
+    let _ = lb.kill();
+    let _ = la.wait();
+    let _ = lb.wait();
+    assert!(
+        cleared,
+        "A outbox must be cleared by ACK received by A's running listener"
+    );
+
+    let list_b = bin()
+        .args(["--config", &cfg_b, "messages", "list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&list_b.stdout).contains("text"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn closed_stdout_pipe_and_unread_pipe_flood_do_not_crash_or_wedge_listener() {
+    let base = tmp_dir("stdout-safe");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b = write_udp_config(&dir_b, &b_addr, "127.0.0.1:9", false);
+    init_node_in(&cfg_b);
+    let target: std::net::SocketAddr = b_addr.parse().unwrap();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let junk = [0x11u8; 64];
+
+    // Case 1: reader end of stdout pipe dropped -> writes get EPIPE, listener must not panic.
+    let mut l1 = bin()
+        .args(["--config", &cfg_b, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(l1.stdout.take());
+    for _ in 0..300 {
+        sock.send_to(&junk, target).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        l1.try_wait().unwrap().is_none(),
+        "listener must survive closed stdout pipe (no BrokenPipe panic)"
+    );
+    let _ = l1.kill();
+    let _ = l1.wait();
+
+    // Case 2: unread full 64KB stdout pipe -> coalesced reject logging must not fill pipe and starve recv.
+    let mut l2 = bin()
+        .args(["--config", &cfg_b, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Keep l2.stdout held but NEVER read for a while; flood thousands of invalid datagrams.
+    let stdout_keep = l2.stdout.take().unwrap();
+    let out_vec = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    std::thread::scope(|s| {
+        let out_shared = out_vec.clone();
+        s.spawn(move || {
+            use std::io::Read;
+            let mut stdout_keep = stdout_keep;
+            let mut buf = [0u8; 65536];
+            while let Ok(n) = stdout_keep.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut g = out_shared.lock().unwrap();
+                g.extend_from_slice(&buf[..n]);
+            }
+        });
+        for _ in 0..8_000 {
+            sock.send_to(&junk, target).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let pk_b: [u8; 32] = hex::decode(
+            std::fs::read_to_string(dir_b.join("node/identity.public"))
+                .unwrap()
+                .trim(),
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let valid = build_text_envelope(
+            &telegnosis_protocol::Identity::generate(),
+            pk_b,
+            b"valid after flood",
+        );
+        for _ in 0..40 {
+            sock.send_to(&valid, target).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if String::from_utf8_lossy(&out_vec.lock().unwrap()).contains("valid after flood") {
+                break;
+            }
+        }
+        let _ = l2.kill();
+        let _ = l2.wait();
+    });
+    let collected_bytes = out_vec.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&collected_bytes);
+    assert!(
+        text.contains("valid after flood"),
+        "listener processed valid frame after flood with unread pipe: got {} bytes",
+        collected_bytes.len()
+    );
+    let rejected_lines = text.matches("(rejected ").count();
+    assert!(
+        rejected_lines < 100,
+        "rejection logs must be coalesced (got {rejected_lines} lines)"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn outbox_list_and_strict_empty_config_values() {
+    let base = tmp_dir("outbox-list");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let cfg_b = write_udp_config(&dir_b, "127.0.0.1:39111", "127.0.0.1:39112", true);
+    init_node_in(&cfg_b);
+    let pk = hex::encode([0x42u8; 32]);
+    let out = bin()
+        .args([
+            "--config",
+            &cfg_b,
+            "send-text",
+            "--to",
+            &pk,
+            "--transport",
+            "satellite",
+            "queued entry",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let list = bin()
+        .args(["--config", &cfg_b, "outbox", "list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("msg_id"));
+    let out_list = bin()
+        .args(["--config", &cfg_b, "outbox-list"])
+        .output()
+        .unwrap();
+    assert!(out_list.status.success());
+    // Check the actual outbox msg_id is present in listing.
+    let st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir_b.join("node/state.json")).unwrap())
+            .unwrap();
+    let msg_id = st["outbox"][0]["msg_id_hex"].as_str().unwrap().to_string();
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains(&msg_id[..16]),
+        "outbox list shows pending msg_id: {}",
+        String::from_utf8_lossy(&list.stdout)
+    );
+
+    // Invalid empty values rejected by config-validate.
+    let cases = [
+        serde_json::json!({"version": 1, "dir": "", "transports": {}, "transmission": {"allow_send": false}, "ai": {"enabled": false}}),
+        serde_json::json!({"version": 1, "transports": {"s": {"kind": "serial", "port": "  ", "mtu": 256}}, "transmission": {"allow_send": false}, "ai": {"enabled": false}}),
+        serde_json::json!({"version": 1, "transports": {}, "transmission": {"allow_send": false}, "ai": {"enabled": true, "program": ""}}),
+        serde_json::json!({"version": 1, "transports": {"u": {"kind": "udp", "local": "127.0.0.1:0", "peer": "127.0.0.1:4000", "mtu": 256}}, "transmission": {"allow_send": false}, "ai": {"enabled": false}}),
+    ];
+    for (i, c) in cases.iter().enumerate() {
+        let p = base.join(format!("empty-{i}.json"));
+        std::fs::write(&p, serde_json::to_string(c).unwrap()).unwrap();
+        let r = bin()
+            .args(["config-validate", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!r.status.success(), "case {i} must be invalid");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

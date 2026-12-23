@@ -155,9 +155,15 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 Ok(0) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Ok(n) => {
+                Ok(n) if n <= chunk.len() => {
                     self.rx.extend(&chunk[..n]);
                     tokio::task::yield_now().await;
+                }
+                Ok(n) => {
+                    return Err(TransportError::Io(format!(
+                        "serial driver overreported read count {n} > buffer {}",
+                        chunk.len()
+                    )));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -645,5 +651,33 @@ mod pty_tests {
             Ok(other) => panic!("expected Closed after master close, got {other:?}"),
             Err(_) => panic!("recv did not return Closed within 3s after PTY hangup"),
         }
+    }
+}
+
+#[cfg(test)]
+mod overreport_tests {
+    use super::*;
+
+    struct Overreport;
+    impl SerialIo for Overreport {
+        fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn read_exact(&mut self, _: &mut [u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(buf.len() + 5)
+        }
+    }
+
+    #[tokio::test]
+    async fn serial_io_overreported_count_returns_error_not_panic() {
+        let mut tr = SerialTransport::new(Overreport, "bad-driver", 512);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), tr.recv())
+            .await
+            .expect("returns promptly")
+            .expect_err("overreport error");
+        assert!(matches!(err, TransportError::Io(_)));
     }
 }

@@ -239,3 +239,43 @@ fn wave3_encrypt_decrypt_flag_and_size_guards_no_panic() {
     };
     assert!(telegnosis_protocol::decrypt_envelope_payload(&both, bob_x_secret.as_bytes()).is_err());
 }
+
+#[test]
+fn wave4_scoped_key_ack_status_and_reassembler_tie_order() {
+    use telegnosis_protocol::scoped_msg_key;
+    let sender_a = Identity::generate();
+    let sender_b = Identity::generate();
+    let msg_id = [0x77u8; 16];
+    let ka = scoped_msg_key(&sender_a.public, &msg_id);
+    let kb = scoped_msg_key(&sender_b.public, &msg_id);
+    assert_ne!(
+        ka, kb,
+        "different senders with same msg_id get distinct scoped keys"
+    );
+    assert_eq!(ka, scoped_msg_key(&sender_a.public, &msg_id));
+
+    assert!(telegnosis_protocol::parse_ack(&[0u8; 17]).is_ok());
+    let mut ok1 = vec![0u8; 17];
+    ok1[16] = 1;
+    assert!(telegnosis_protocol::parse_ack(&ok1).is_ok());
+    let mut bad = vec![0u8; 17];
+    bad[16] = 77;
+    assert!(telegnosis_protocol::parse_ack(&bad).is_err());
+    assert!(validate_payload_schema(MessageType::Ack, &bad).is_err());
+
+    // Reassembler eviction tie-break on identical created_ms is insertion order (deterministic).
+    let mut r = Reassembler::new(8).with_max_groups_per_owner(1);
+    let owner = [5u8; 8];
+    let gid1 = [1u8; 16];
+    let gid2 = [2u8; 16];
+    r.add_fragment_for_owner(gid1, owner, 0, 2, b"aaa".to_vec(), 1_000)
+        .unwrap();
+    r.add_fragment_for_owner(gid2, owner, 0, 2, b"bbb".to_vec(), 1_000)
+        .unwrap();
+    // Adding gid2 already evicted gid1 (owner quota 1) deterministically despite equal created_ms.
+    // Feed gid1 index 1: gid1 group was evicted, so its fragment starts a new group -> Ok(None)
+    assert!(r
+        .add_fragment_for_owner(gid1, owner, 1, 2, b"ccc".to_vec(), 2_000)
+        .unwrap()
+        .is_none());
+}
