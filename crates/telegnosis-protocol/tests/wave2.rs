@@ -193,3 +193,49 @@ fn reassembler_per_owner_quota_protects_other_owners() {
         .expect("victim group survived attacker owner churn");
     assert_eq!(done, b"hello world!".to_vec());
 }
+
+#[test]
+fn wave3_encrypt_decrypt_flag_and_size_guards_no_panic() {
+    let alice = Identity::generate();
+    let bob_x_secret = XStaticSecret::from([0x42u8; 32]);
+    let bob_x_pub = XPublicKey::from(&bob_x_secret).to_bytes();
+    let msg = build_message(
+        MessageType::Text,
+        b"hello".to_vec(),
+        &alice,
+        None,
+        0,
+        60_000,
+        1,
+        now_ms(),
+    )
+    .unwrap();
+
+    // encrypt_with_identity must reject FLAG_FRAGMENT inputs.
+    let mut frag_hdr_msg = msg.clone();
+    frag_hdr_msg.header.flags |= telegnosis_protocol::FLAG_FRAGMENT;
+    assert!(telegnosis_protocol::encrypt_with_identity(&frag_hdr_msg, &bob_x_pub, &alice).is_err());
+
+    // decrypt_envelope_payload on oversized struct payload must return Err (never debug_assert panic).
+    let big = SignedMessage {
+        header: MessageHeader {
+            flags: FLAG_ENCRYPTED,
+            payload_len: 5000,
+            sender: alice.public,
+            ..msg.header.clone()
+        },
+        payload: vec![0u8; 5000],
+        signature: [0u8; 64],
+    };
+    assert!(telegnosis_protocol::decrypt_envelope_payload(&big, bob_x_secret.as_bytes()).is_err());
+
+    // decrypt_envelope_payload must reject FLAG_FRAGMENT combined with FLAG_ENCRYPTED.
+    let both = SignedMessage {
+        header: MessageHeader {
+            flags: FLAG_ENCRYPTED | telegnosis_protocol::FLAG_FRAGMENT,
+            ..big.header.clone()
+        },
+        ..big
+    };
+    assert!(telegnosis_protocol::decrypt_envelope_payload(&both, bob_x_secret.as_bytes()).is_err());
+}

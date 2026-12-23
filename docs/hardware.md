@@ -25,7 +25,7 @@ Build the CLI with real serial port support using:
 cargo build --release -p telegnosis-cli --features serial
 ```
 
-This compiles `serialport` with `default-features = false` (no `libudev` requirement). The CLI opens `port` from the transport config at `baud` (default 9600) and passes length-prefixed envelopes through `SerialTransport`. `SerialTransport` buffers partial prefixes and payloads across read timeouts (never discarding partial `read_exact` bytes), resyncs after implausible length prefixes by scanning for complete frame chains reaching buffered data (with bounded work and executor yields between batches so continuous noise never defeats timeouts), maps fatal hangup errors (`BrokenPipe` etc.) to `TransportError::Closed` so `listen` prints `(link closed)` and exits, and keeps reading on idle timeouts rather than returning a false end-of-link. Without `--features serial`, a serial transport config passes `config-validate` but `send`/`listen` refuse to open it and tell you to rebuild with `--features serial`.
+This compiles `serialport` with `default-features = false` (no `libudev` requirement). The CLI opens `port` from the transport config at `baud` (default 9600) and passes length-prefixed envelopes through `SerialTransport`. `SerialTransport` restores `O_NONBLOCK` on Unix real serial fds and uses non-blocking `write`/`poll` with a bounded 1.5s write deadline (never a kernel-blocking `write(2)` for large frames). `SerialTransport` buffers partial prefixes and payloads across read timeouts (never discarding partial `read_exact` bytes), resyncs after implausible length prefixes by scanning for complete frame chains reaching buffered data (with bounded work and executor yields between batches so continuous noise never defeats timeouts), maps fatal hangup errors (`BrokenPipe` etc.) to `TransportError::Closed` so `listen` prints `(link closed)` and exits, and keeps reading on idle timeouts rather than returning a false end-of-link. Without `--features serial`, a serial transport config passes `config-validate` but `send`/`listen` refuse to open it and tell you to rebuild with `--features serial`.
 
 ### Radio transceiver / SDR modem
 
@@ -35,7 +35,7 @@ modulates/transmits it; the remote modem demodulates it and emits the frame
 back. Telegnosis Link does not touch the radio modulator.
 
 Characteristics this assumes: point-to-point configuration, full-duplex or
-half-duplex with careful timing, ≤ 128 bytes per frame at low baud rates.
+half-duplex with careful timing, `mtu` and `max_frame_size` >= 256 bytes (envelopes have 186 bytes of header/signature/CRC overhead and unfragmented ACKs are 203 bytes; smaller budgets are rejected by config validation).
 
 ### Underwater / acoustic modem
 

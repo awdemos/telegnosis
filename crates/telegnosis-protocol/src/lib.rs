@@ -221,8 +221,10 @@ pub fn encrypt_with_identity(
     peer_x25519_public: &[u8; 32],
     identity: &crypto::Identity,
 ) -> ProtocolResult<SignedMessage> {
-    if msg.header.flags & FLAG_ENCRYPTED != 0 {
-        return Err(ProtocolError::Malformed("message is already encrypted"));
+    if msg.header.flags & (FLAG_ENCRYPTED | FLAG_FRAGMENT) != 0 {
+        return Err(ProtocolError::Malformed(
+            "message is already encrypted or flagged as a fragment",
+        ));
     }
     let expected_len = crypto::ENCRYPTED_HEADER_LEN + msg.payload.len() + crypto::AEAD_TAG_LEN;
     if expected_len > MAX_PAYLOAD_LEN {
@@ -258,6 +260,17 @@ pub fn decrypt_envelope_payload(
 ) -> ProtocolResult<Vec<u8>> {
     if msg.header.flags & FLAG_ENCRYPTED == 0 {
         return Err(ProtocolError::Malformed("message is not flagged encrypted"));
+    }
+    if msg.header.flags & FLAG_FRAGMENT != 0 {
+        return Err(ProtocolError::Malformed(
+            "cannot decrypt a fragment envelope",
+        ));
+    }
+    if msg.payload.len() > MAX_PAYLOAD_LEN {
+        return Err(ProtocolError::PayloadTooLarge(
+            msg.payload.len(),
+            MAX_PAYLOAD_LEN,
+        ));
     }
     if msg.header.payload_len as usize != msg.payload.len() {
         return Err(ProtocolError::Malformed("payload_len mismatch"));

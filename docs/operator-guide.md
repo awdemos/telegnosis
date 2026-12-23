@@ -103,10 +103,11 @@ See `docs/ai-stdio.md` for the wire contract.
 
 1. Quit the first listener (`Ctrl-C`).
 2. Start a new listener on the same state directory: peers, inbox, outbox, rate-limit timestamps, and replay seen-IDs are reloaded from `state.json`.
-3. Outbox entries survive and are re-attempted on the next send (or explicit retry when their `next_retry_ms` is due).
+3. Outbox entries survive and are re-attempted after the next send's own frames (small bounded batch) and on a timer during `listen` when `allow_send = true`.
 
 ## Disconnecting gracefully
 
 - `telegnosis listen` prints `(link closed)` and exits cleanly when the transport returns `None`.
 - Errors during `recv` print and continue for non-`once` listeners; rejected inbound frames print `(rejected: ...)` and are not stored in the inbox.
+- Direct messages carry `FLAG_ACK_REQUESTED`. If the receiver already accepted a message and sees its ARQ retransmission (e.g. first ACK was lost), it re-sends an ACK without inserting a second inbox entry. Only non-broadcast `status = 0` ACKs signed by the original recipient clear outbox entries.
 - Outbox backoff is `base_backoff_ms * 2^min(attempts, 8)` (default base 1000 ms, 4 attempts maximum). After the last attempt an entry is marked `expired` and kept in `outbox` rather than silently dropped.

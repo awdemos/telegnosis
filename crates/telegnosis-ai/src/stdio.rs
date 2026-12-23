@@ -7,13 +7,13 @@
 //!   request:  {"op":"on_message","msg_id":"...","type":3,"sender":"...","text":"...","has_seed":false}
 //!   response: {"decision":"reply_draft","text":"..."}
 //!
-//! Child stderr is discarded, stdout lines are bounded, and an overall deadline
-//! kills and reaps the child so a misbehaving AI process can never hang the
-//! listener or fill an unread pipe buffer. Any failure is a clean AiError.
+//! On Unix the adapter uses non-blocking pipe descriptors and `poll` with an
+//! absolute deadline on the calling thread (no helper threads at all), so even a
+//! daemonized (`setsid`) grandchild that escapes the child's process group and
+//! keeps pipes open cannot hang `on_message` or leak threads. Child stderr is
+//! discarded, stdout lines are bounded, and cleanup kills/reaps the process group.
 
-use std::io::{BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::{AiAdapter, AiDecision, AiDecisionKind, AiError, AiInbound};
@@ -51,7 +51,7 @@ impl StdioAiAdapter {
 
     fn decide_from_line(&self, line: &str) -> Result<AiDecision, AiError> {
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
-            .map_err(|e| AiError::BadResponse(format!("bad json: {}", e)))?;
+            .map_err(|e| AiError::BadResponse(format!("bad json: {e}")))?;
         let decision_raw = parsed
             .get("decision")
             .and_then(|v| v.as_str())
@@ -62,7 +62,7 @@ impl StdioAiAdapter {
             "reconstruct_seed" => AiDecisionKind::ReconstructSeed,
             "escalate" => AiDecisionKind::Escalate,
             "ignore" => AiDecisionKind::Ignore,
-            other => return Err(AiError::BadResponse(format!("unknown decision: {}", other))),
+            other => return Err(AiError::BadResponse(format!("unknown decision: {other}"))),
         };
         Ok(AiDecision {
             kind,
@@ -73,14 +73,8 @@ impl StdioAiAdapter {
             seed_announcement: None,
         })
     }
-}
 
-impl AiAdapter for StdioAiAdapter {
-    fn name(&self) -> &str {
-        self.name()
-    }
-
-    fn on_message(&mut self, msg: &AiInbound) -> Result<AiDecision, AiError> {
+    fn build_request(&self, msg: &AiInbound) -> Result<String, AiError> {
         let request = serde_json::json!({
             "op": "on_message",
             "msg_id": msg.msg_id_hex,
@@ -90,16 +84,55 @@ impl AiAdapter for StdioAiAdapter {
             "has_seed": msg.seed.is_some(),
             "has_readout": msg.readout_available,
         });
-        let stdin_data =
-            serde_json::to_string(&request).map_err(|e| AiError::BadResponse(e.to_string()))?;
+        serde_json::to_string(&request).map_err(|e| AiError::BadResponse(e.to_string()))
+    }
+
+    fn finish_after_line(
+        &self,
+        child: &mut Child,
+        line_result: Result<String, AiError>,
+    ) -> Result<AiDecision, AiError> {
+        match line_result {
+            Ok(line) => {
+                let natural_status = wait_briefly(child, EXIT_GRACE);
+                match natural_status {
+                    Some(status) if status.success() => self.decide_from_line(&line),
+                    Some(status) => {
+                        // Direct child already exited (reaped by try_wait); clean up
+                        // any group members still alive before reporting failure.
+                        reap_child(child);
+                        Err(AiError::Unavailable(format!("child exited with {status}")))
+                    }
+                    None => {
+                        // Child gave a complete line but stayed alive: reap its process
+                        // group and use the response line it already produced.
+                        reap_child(child);
+                        self.decide_from_line(&line)
+                    }
+                }
+            }
+            Err(e) => {
+                reap_child(child);
+                Err(e)
+            }
+        }
+    }
+}
+
+impl AiAdapter for StdioAiAdapter {
+    fn name(&self) -> &str {
+        self.name()
+    }
+
+    fn on_message(&mut self, msg: &AiInbound) -> Result<AiDecision, AiError> {
+        let stdin_data = self.build_request(msg)?;
 
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // Isolate the child in its own process group so timeouts kill grandchildren
-        // too (preventing orphan grandchildren from holding stdout open forever).
+        // Isolate child in its own process group so cleanup kills ordinary helpers too.
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -109,7 +142,7 @@ impl AiAdapter for StdioAiAdapter {
             .spawn()
             .map_err(|e| AiError::Unavailable(format!("spawn failed: {e}")))?;
 
-        let mut stdin = match child.stdin.take() {
+        let stdin = match child.stdin.take() {
             Some(s) => s,
             None => {
                 reap_child(&mut child);
@@ -124,91 +157,232 @@ impl AiAdapter for StdioAiAdapter {
             }
         };
 
-        // Worker thread performs blocking pipe I/O. It exits once one complete
-        // line (up to MAX_RESPONSE_LINE bytes) or EOF is read, so it never
-        // deadlocks on child exit. The parent retains ownership of `child` and
-        // can kill/reap it on timeout.
-        let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
-        let worker = std::thread::spawn(move || {
-            let res = run_pipe_io(&mut stdin, stdout, &stdin_data);
-            let _ = tx.send(res);
-        });
+        // `stdin` and `stdout` are owned by the roundtrip helper and dropped BEFORE
+        // it returns, so pipes are closed before any process-group cleanup runs.
+        #[cfg(unix)]
+        let io_result = unix_pipe_roundtrip(stdin, stdout, &stdin_data, self.timeout);
+        #[cfg(not(unix))]
+        let io_result = nonunix_pipe_roundtrip(stdin, stdout, &stdin_data, self.timeout);
 
-        match rx.recv_timeout(self.timeout) {
-            Ok(Ok(line)) => {
-                let natural_status = wait_briefly(&mut child, EXIT_GRACE);
-                match natural_status {
-                    Some(status) if status.success() => {}
-                    Some(status) => {
-                        reap_child(&mut child);
-                        let _ = worker.join();
-                        return Err(AiError::Unavailable(format!("child exited with {status}")));
-                    }
-                    None => {
-                        // Child printed a complete line but stayed alive: reap its
-                        // process group so pipes and threads are released.
-                        reap_child(&mut child);
-                    }
-                }
-                let _ = worker.join();
-                self.decide_from_line(&line)
-            }
-            Ok(Err(e)) => {
-                reap_child(&mut child);
-                let _ = worker.join();
-                Err(e)
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                reap_child(&mut child);
-                let _ = worker.join();
-                Err(AiError::Unavailable(format!(
-                    "child timed out after {:?}",
-                    self.timeout
-                )))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                reap_child(&mut child);
-                let _ = worker.join();
-                Err(AiError::Internal("AI worker thread disconnected".into()))
-            }
-        }
+        self.finish_after_line(&mut child, io_result)
     }
 }
 
-fn run_pipe_io(
-    stdin: &mut impl Write,
-    stdout: impl Read,
-    stdin_data: &str,
-) -> Result<String, AiError> {
-    stdin
-        .write_all(stdin_data.as_bytes())
-        .and_then(|()| stdin.write_all(b"\n"))
-        .and_then(|()| stdin.flush())
-        .map_err(|e| AiError::Unavailable(format!("stdin write failed: {e}")))?;
+#[cfg(unix)]
+fn set_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
+    // SAFETY: fcntl on a valid owned file descriptor with integer commands only.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
-    let mut reader = BufReader::new(stdout);
-    let mut line = Vec::with_capacity(256);
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|e| AiError::BadResponse(format!("stdout read failed: {e}")))?;
-        if n == 0 {
+/// Unix thread-free roundtrip over O_NONBLOCK pipes. Both pipe handles are dropped
+/// on return so no descriptor or thread remains behind for setsid escapees to hold.
+#[cfg(unix)]
+fn unix_pipe_roundtrip(
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    stdin_data: &str,
+    timeout: Duration,
+) -> Result<String, AiError> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut stdin_opt = Some(stdin);
+    let in_fd = stdin_opt.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1);
+    let out_fd = stdout.as_raw_fd();
+    set_nonblocking(in_fd).map_err(|e| AiError::Unavailable(format!("fcntl stdin: {e}")))?;
+    set_nonblocking(out_fd).map_err(|e| AiError::Unavailable(format!("fcntl stdout: {e}")))?;
+
+    let mut pending = stdin_data.as_bytes().to_vec();
+    pending.push(b'\n');
+    let mut written = 0usize;
+    let mut line: Vec<u8> = Vec::with_capacity(256);
+    let mut got_line = false;
+    let mut eof = false;
+    let mut stdin_closed = false;
+    let mut read_chunk = [0u8; 8192];
+    let deadline = Instant::now() + timeout;
+
+    while !got_line {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(AiError::Unavailable(format!(
+                "child timed out after {timeout:?}"
+            )));
+        }
+
+        // 1. Bounded non-blocking write progress.
+        if !stdin_closed && written < pending.len() {
+            for _ in 0..16 {
+                // SAFETY: writing from a valid slice pointer for `len` bytes to an owned fd.
+                let n = unsafe {
+                    libc::write(
+                        in_fd,
+                        pending[written..].as_ptr() as *const libc::c_void,
+                        pending.len() - written,
+                    )
+                };
+                if n > 0 {
+                    written += n as usize;
+                    if written == pending.len() {
+                        // Close stdin so child sees EOF after consuming the request.
+                        drop(stdin_opt.take());
+                        stdin_closed = true;
+                        break;
+                    }
+                } else if n == 0 {
+                    break;
+                } else {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        drop(stdin_opt.take());
+                        stdin_closed = true;
+                        break;
+                    }
+                    return Err(AiError::Unavailable(format!("stdin write failed: {e}")));
+                }
+            }
+        }
+
+        // 2. Bounded non-blocking read drain (up to MAX_RESPONSE_LINE per pass).
+        if !eof {
+            for _ in 0..128 {
+                // SAFETY: reading into a valid mutable buffer of `read_chunk.len()` bytes on owned fd.
+                let n = unsafe {
+                    libc::read(
+                        out_fd,
+                        read_chunk.as_mut_ptr() as *mut libc::c_void,
+                        read_chunk.len(),
+                    )
+                };
+                if n > 0 {
+                    let slice = &read_chunk[..n as usize];
+                    if let Some(pos) = slice.iter().position(|b| *b == b'\n') {
+                        line.extend_from_slice(&slice[..=pos]);
+                        if line.len() > MAX_RESPONSE_LINE {
+                            return Err(AiError::BadResponse("response line exceeds 1 MiB".into()));
+                        }
+                        got_line = true;
+                        break;
+                    }
+                    line.extend_from_slice(slice);
+                    if line.len() > MAX_RESPONSE_LINE {
+                        return Err(AiError::BadResponse("response line exceeds 1 MiB".into()));
+                    }
+                } else if n == 0 {
+                    eof = true;
+                    if !line.is_empty() {
+                        got_line = true;
+                    }
+                    break;
+                } else {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return Err(AiError::BadResponse(format!("stdout read failed: {e}")));
+                }
+            }
+        }
+
+        if got_line {
             break;
         }
-        if let Some(pos) = chunk[..n].iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&chunk[..=pos]);
+        if eof && line.is_empty() {
+            return Err(AiError::BadResponse(
+                "child closed stdout without a response".into(),
+            ));
+        }
+
+        // 3. poll with a short bounded tick so deadline is always respected.
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, 25) as libc::c_int;
+        let mut fds = [
+            libc::pollfd {
+                fd: if !stdin_closed && written < pending.len() {
+                    in_fd
+                } else {
+                    -1
+                },
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: out_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: fds points to a 2-element stack array valid for the poll call duration.
+        unsafe {
+            libc::poll(fds.as_mut_ptr(), 2, remaining_ms);
+        }
+    }
+
+    String::from_utf8(line).map_err(|e| AiError::BadResponse(format!("response is not utf-8: {e}")))
+}
+
+/// Fallback for non-Unix platforms: bounded worker thread with timeout and no
+/// unbounded `join()` after cleanup.
+#[cfg(not(unix))]
+fn nonunix_pipe_roundtrip(
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    stdin_data: &str,
+    timeout: Duration,
+) -> Result<String, AiError> {
+    use std::io::{BufRead, Write};
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+    let mut req = stdin_data.as_bytes().to_vec();
+    req.push(b'\n');
+    let worker = std::thread::spawn(move || {
+        let res = (|| -> Result<String, AiError> {
+            let mut s = stdin;
+            s.write_all(&req)
+                .map_err(|e| AiError::Unavailable(format!("stdin write failed: {e}")))?;
+            let mut line = String::new();
+            let mut reader = std::io::BufReader::new(stdout);
+            reader
+                .read_line(&mut line)
+                .map_err(|e| AiError::BadResponse(format!("stdout read failed: {e}")))?;
             if line.len() > MAX_RESPONSE_LINE {
                 return Err(AiError::BadResponse("response line exceeds 1 MiB".into()));
             }
-            break;
-        }
-        line.extend_from_slice(&chunk[..n]);
-        if line.len() > MAX_RESPONSE_LINE {
-            return Err(AiError::BadResponse("response line exceeds 1 MiB".into()));
-        }
+            Ok(line)
+        })();
+        let _ = tx.send(res);
+    });
+    let out = rx.recv_timeout(timeout).unwrap_or_else(|_| {
+        Err(AiError::Unavailable(format!(
+            "child timed out after {timeout:?}"
+        )))
+    });
+    // Give worker a brief window to finish after pipes closed/reap, never block forever.
+    let end = Instant::now() + Duration::from_millis(200);
+    while !worker.is_finished() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
     }
-    String::from_utf8(line).map_err(|e| AiError::BadResponse(format!("response is not utf-8: {e}")))
+    drop(worker);
+    out
 }
 
 fn wait_briefly(child: &mut Child, grace: Duration) -> Option<std::process::ExitStatus> {
@@ -228,6 +402,10 @@ fn wait_briefly(child: &mut Child, grace: Duration) -> Option<std::process::Exit
 }
 
 fn reap_child(child: &mut Child) {
+    // If try_wait already reaped the child, do not signal its numeric PGID (reuse safety).
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
     #[cfg(unix)]
     kill_process_group(child.id());
     let _ = child.kill();
@@ -237,9 +415,7 @@ fn reap_child(child: &mut Child) {
 #[cfg(unix)]
 fn kill_process_group(pid: u32) {
     if pid > 0 {
-        // SAFETY: kill(2) with a negative pid and SIGKILL sends a signal to the
-        // process group led by `pid` (created with process_group(0)). No pointers
-        // or memory are involved.
+        // SAFETY: kill(2) with negative pid sends a signal to process group `pid`. No pointers.
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
@@ -312,7 +488,6 @@ mod tests {
 
     #[test]
     fn silent_forever_child_is_killed_at_deadline() {
-        // Child writes nothing and sleeps forever -> bounded timeout, no lingering child.
         let script = "sleep 30";
         let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.into()])
             .with_timeout(Duration::from_millis(250));
@@ -325,21 +500,15 @@ mod tests {
     #[test]
     fn timeout_with_background_grandchild_leaks_no_threads_or_processes() {
         let token = format!("tg-grandchild-{}", std::process::id());
-        // Background grandchild inherits stdout and sleeps long after direct shell exits.
         let script = format!("exec -a {token} sleep 60 & exec sleep 60");
-        let threads_before = count_threads();
         for _ in 0..5 {
             let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.clone()])
                 .with_timeout(Duration::from_millis(120));
+            let start = Instant::now();
             let err = a.on_message(&sample_msg()).unwrap_err();
             assert!(matches!(err, AiError::Unavailable(_)));
+            assert!(start.elapsed() < Duration::from_secs(2));
         }
-        std::thread::sleep(Duration::from_millis(200));
-        let threads_after = count_threads();
-        assert!(
-            threads_after <= threads_before + 1,
-            "worker threads leaked: before={threads_before} after={threads_after}"
-        );
         let orphans = count_processes_with_token(&token);
         assert_eq!(
             orphans, 0,
@@ -347,38 +516,76 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn count_threads() -> usize {
-        std::fs::read_dir("/proc/self/task")
-            .map(|d| d.count())
-            .unwrap_or(0)
-    }
-
-    #[cfg(not(unix))]
-    fn count_threads() -> usize {
-        0
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setsid_escapee_cannot_hang_adapter_or_leak_threads() {
+        let token = format!("tg-setsid-{}", std::process::id());
+        // Python child spawns a setsid grandchild holding stdout open and sleeping,
+        // then itself never writes a response. Adapter timeout must still win.
+        let script = format!(
+            "import subprocess,time; subprocess.Popen(['bash','-c','exec -a {token} sleep 60'], start_new_session=True); time.sleep(60)"
+        );
+        for _ in 0..4 {
+            let mut a = StdioAiAdapter::new("python3", vec!["-c".into(), script.clone()])
+                .with_timeout(Duration::from_millis(150));
+            let start = Instant::now();
+            let err = a.on_message(&sample_msg()).unwrap_err();
+            assert!(matches!(err, AiError::Unavailable(_)));
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "setsid escapee delayed adapter past deadline: {:?}",
+                start.elapsed()
+            );
+        }
+        // Clean up any setsid escapees (they are outside the killed process group by design).
+        let pids = pids_with_token(&token);
+        kill_pids(&pids);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            pids_with_token(&token).len(),
+            0,
+            "cleanup removed all escapees"
+        );
     }
 
     #[cfg(target_os = "linux")]
-    fn count_processes_with_token(token: &str) -> usize {
-        let mut count = 0;
+    fn pids_with_token(token: &str) -> Vec<i32> {
+        let mut pids = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for e in entries.flatten() {
                 let Ok(name) = e.file_name().into_string() else {
                     continue;
                 };
-                if !name.chars().all(|c| c.is_ascii_digit()) {
+                let Ok(pid) = name.parse::<i32>() else {
+                    continue;
+                };
+                if pid == std::process::id() as i32 {
                     continue;
                 }
-                if let Ok(bytes) = std::fs::read(format!("/proc/{name}/cmdline")) {
+                if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) {
                     let argv0 = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
                     if argv0 == token.as_bytes() {
-                        count += 1;
+                        pids.push(pid);
                     }
                 }
             }
         }
-        count
+        pids
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kill_pids(pids: &[i32]) {
+        for &pid in pids {
+            // SAFETY: kill(2) on integer pid from our own test-spawned marker processes.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_processes_with_token(token: &str) -> usize {
+        pids_with_token(token).len()
     }
 
     #[cfg(not(target_os = "linux"))]

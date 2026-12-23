@@ -694,3 +694,145 @@ fn outbox_retries_not_starved_by_incoming_udp_flood() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn listener_reacks_duplicate_retransmission_without_duplicate_inbox() {
+    use telegnosis_protocol::FLAG_ACK_REQUESTED;
+
+    let base = tmp_dir("reak");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    // Bind sender-side socket first so B's config can send ACKs directly back to it.
+    let sender_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender_sock
+        .set_read_timeout(Some(std::time::Duration::from_secs(4)))
+        .unwrap();
+    let sender_addr = sender_sock.local_addr().unwrap().to_string();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let cfg_b = write_udp_config(&dir_b, &b_local, &sender_addr, true);
+    init_node_in(&cfg_b);
+    let pk_b_hex = std::fs::read_to_string(dir_b.join("node/identity.public"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let pk_b: [u8; 32] = hex::decode(pk_b_hex).unwrap().try_into().unwrap();
+
+    let mut listener = bin()
+        .args(["--config", &cfg_b, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn listener");
+
+    let signer = telegnosis_protocol::Identity::generate();
+    let wire = telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Text,
+        b"please ack reliably".to_vec(),
+        &signer,
+        Some(pk_b),
+        FLAG_ACK_REQUESTED,
+        60_000,
+        7,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+
+    let target: std::net::SocketAddr = b_local.parse().unwrap();
+    // Send repeatedly until first ACK arrives (handles listener socket bind timing).
+    let mut ack1 = None;
+    for _ in 0..30 {
+        sender_sock.send_to(&wire, target).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut buf = [0u8; 2048];
+        if let Ok((n, _)) = sender_sock.recv_from(&mut buf) {
+            ack1 = Some(buf[..n].to_vec());
+            break;
+        }
+    }
+    let ack1 = ack1.expect("first ACK received");
+    let acked1 = parse_ack_id(&ack1).expect("ack1 msg_id matches");
+    assert_eq!(acked1, valid_msg_id(&wire));
+
+    // Simulate first ACK having been lost: send duplicate ARQ retransmission and expect a fresh ACK.
+    sender_sock.send_to(&wire, target).unwrap();
+    let mut second_ack_ok = false;
+    for _ in 0..4 {
+        let mut buf = [0u8; 2048];
+        if let Ok((n, _)) = sender_sock.recv_from(&mut buf) {
+            if let Some(id) = parse_ack_id(&buf[..n]) {
+                if id == valid_msg_id(&wire) {
+                    second_ack_ok = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = listener.kill();
+    let _ = listener.wait();
+    assert!(
+        second_ack_ok,
+        "duplicate retransmission must trigger a fresh ACK"
+    );
+
+    // Inbox still contains the message only once.
+    let state_raw = std::fs::read_to_string(dir_b.join("node/state.json")).unwrap();
+    let state_v: serde_json::Value = serde_json::from_str(&state_raw).unwrap();
+    assert_eq!(state_v["inbox"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn parse_ack_id(wire: &[u8]) -> Option<[u8; 16]> {
+    let env = telegnosis_protocol::decode_envelope(wire).ok()?;
+    if env.header.msg_type != telegnosis_protocol::MessageType::Ack {
+        return None;
+    }
+    telegnosis_protocol::parse_ack(&env.payload)
+        .ok()
+        .map(|(id, _)| id)
+}
+
+#[test]
+fn serial_example_configs_validate_and_tiny_mtu_rejected() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for ex in [
+        "serial-radio.example.json",
+        "serial-underwater.example.json",
+    ] {
+        let p = root.join("examples").join(ex);
+        let out = bin()
+            .args(["config-validate", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{ex} must validate: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    // Also mtu=128 now rejected by config-validate since <256.
+    let base = tmp_dir("mtu128");
+    let bad = base.join("bad128.json");
+    let json = serde_json::json!({
+        "version": 1,
+        "transmission": {"allow_send": true, "max_frame_size": 128},
+        "transports": {"radio": {"kind": "serial", "port": "/dev/null", "mtu": 128}},
+        "ai": {"enabled": false}
+    });
+    std::fs::write(&bad, serde_json::to_string(&json).unwrap()).unwrap();
+    let out = bin()
+        .args(["config-validate", bad.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "mtu/max_frame_size 128 must be rejected"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -266,37 +266,208 @@ impl SerialIo for FakeModem {
 #[cfg(feature = "serial")]
 pub mod real {
     //! Real serial port adapter (used by the `serial` feature).
+    //!
+    //! `serialport` clears `O_NONBLOCK` on its fd, which lets large `write(2)` calls
+    //! sleep inside the kernel beyond the configured timeout. We restore
+    //! `O_NONBLOCK` and drive `write`/`poll` with an absolute deadline so writes
+    //! never block indefinitely or pin a Tokio worker for unbounded time.
     use super::SerialIo;
     use std::io;
+    use std::time::{Duration, Instant};
+
+    const WRITE_TIMEOUT: Duration = Duration::from_millis(1_500);
 
     pub struct SerialPort {
-        port: Box<dyn serialport::SerialPort>,
+        _port: Box<dyn serialport::SerialPort>,
+        #[cfg(unix)]
+        fd: std::os::unix::io::RawFd,
     }
 
     impl SerialPort {
         pub fn open(port_name: &str, baud_rate: u32) -> io::Result<Self> {
-            let port = serialport::new(port_name, baud_rate)
-                .timeout(std::time::Duration::from_millis(500))
-                .open()?;
-            Ok(Self { port })
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                let native = serialport::new(port_name, baud_rate)
+                    .timeout(Duration::from_millis(500))
+                    .open_native()?;
+                let fd = native.as_raw_fd();
+                set_nonblocking_fd(fd)?;
+                Ok(Self {
+                    _port: Box::new(native),
+                    fd,
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let port = serialport::new(port_name, baud_rate)
+                    .timeout(Duration::from_millis(500))
+                    .open()?;
+                Ok(Self { _port: port })
+            }
         }
+    }
+
+    #[cfg(unix)]
+    fn set_nonblocking_fd(fd: std::os::unix::io::RawFd) -> io::Result<()> {
+        // SAFETY: fcntl on a valid open fd with integer commands only.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn nonblocking_write_deadline(fd: std::os::unix::io::RawFd, bytes: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let remaining = bytes.len() - written;
+            // SAFETY: writing from a valid slice pointer for `remaining` bytes on owned fd.
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    bytes[written..].as_ptr() as *const libc::c_void,
+                    remaining,
+                )
+            };
+            if n > 0 {
+                written += n as usize;
+                continue;
+            }
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "serial write returned 0",
+                ));
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.kind() != io::ErrorKind::WouldBlock {
+                return Err(e);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "serial write timed out waiting for TX space",
+                ));
+            }
+            let wait_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 100) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: pfd is a valid single-element stack pollfd; no pointers beyond it.
+            let r = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if r > 0 {
+                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "serial write hangup/error",
+                    ));
+                }
+            } else if r < 0 {
+                let pe = io::Error::last_os_error();
+                if pe.kind() != io::ErrorKind::Interrupted {
+                    return Err(pe);
+                }
+            } else if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "serial write timed out in poll",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn nonblocking_read_once(fd: std::os::unix::io::RawFd, buf: &mut [u8]) -> io::Result<usize> {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd is a valid single-element stack pollfd. 20ms poll tick keeps recv responsive.
+        let r = unsafe { libc::poll(&mut pfd, 1, 20) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                return Ok(0);
+            }
+            return Err(e);
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "serial link hangup",
+            ));
+        }
+        if r == 0 || pfd.revents & libc::POLLIN == 0 {
+            return Ok(0);
+        }
+        // SAFETY: reading into valid mutable buffer `buf` on owned fd (O_NONBLOCK set).
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+        ) {
+            return Ok(0);
+        }
+        Err(e)
     }
 
     impl SerialIo for SerialPort {
         fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-            use std::io::Write;
-            self.port.write_all(bytes)
+            #[cfg(unix)]
+            {
+                nonblocking_write_deadline(self.fd, bytes)
+            }
+            #[cfg(not(unix))]
+            {
+                self._port.write_all(bytes)
+            }
         }
         fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
-            use std::io::Read;
-            self.port.read_exact(buf)
+            let deadline = Instant::now() + WRITE_TIMEOUT;
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "serial read_exact timeout",
+                    ));
+                }
+                let n = self.read(&mut buf[pos..])?;
+                if n > 0 {
+                    pos += n;
+                }
+            }
+            Ok(())
         }
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            use std::io::Read;
-            match self.port.read(buf) {
-                Ok(n) => Ok(n),
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(0),
-                Err(e) => Err(e),
+            #[cfg(unix)]
+            {
+                nonblocking_read_once(self.fd, buf)
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::Read;
+                self._port.read(buf)
             }
         }
     }
@@ -409,5 +580,70 @@ mod tests {
             .expect("task joined")
             .expect("recv ok");
         assert_eq!(got, Some(b"world".to_vec()));
+    }
+}
+
+#[cfg(all(test, feature = "serial", target_os = "linux"))]
+mod pty_tests {
+    use super::*;
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::io::RawFd;
+
+    fn open_pty() -> (File, String) {
+        // SAFETY: POSIX PTY allocation ioctls with valid pointers/fds; returns owned fd wrapped in File.
+        unsafe {
+            let master_fd: RawFd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(master_fd >= 0, "posix_openpt failed");
+            let master = File::from_raw_fd(master_fd);
+            assert_eq!(libc::grantpt(master_fd), 0, "grantpt failed");
+            assert_eq!(libc::unlockpt(master_fd), 0, "unlockpt failed");
+            let mut n: libc::c_int = 0;
+            assert_eq!(libc::ioctl(master_fd, libc::TIOCGPTN, &mut n), 0);
+            let path = format!("/dev/pts/{n}");
+            (master, path)
+        }
+    }
+
+    #[test]
+    fn large_write_to_stalled_pty_is_bounded_per_call() {
+        let (master, slave_path) = open_pty();
+        let mut port =
+            crate::serial::real::SerialPort::open(&slave_path, 9600).expect("open real serial");
+        let big = vec![0x55u8; 65_000];
+        let mut saw_timeout_err = false;
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let r = port.write_all(&big);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(3),
+                "single serial write_all call must be bounded, took {:?}",
+                start.elapsed()
+            );
+            if r.is_err() {
+                saw_timeout_err = true;
+                break;
+            }
+        }
+        drop(master);
+        assert!(
+            saw_timeout_err,
+            "unread PTY must eventually fill and return bounded write error"
+        );
+    }
+
+    #[tokio::test]
+    async fn pty_master_close_maps_to_closed_transport_error() {
+        let (master, slave_path) = open_pty();
+        let port =
+            crate::serial::real::SerialPort::open(&slave_path, 9600).expect("open real serial");
+        let mut tr = SerialTransport::new(port, "pty-serial", 512);
+        drop(master); // close PTY master -> hangup
+        let res = tokio::time::timeout(std::time::Duration::from_secs(3), tr.recv()).await;
+        match res {
+            Ok(Err(TransportError::Closed)) => {}
+            Ok(other) => panic!("expected Closed after master close, got {other:?}"),
+            Err(_) => panic!("recv did not return Closed within 3s after PTY hangup"),
+        }
     }
 }

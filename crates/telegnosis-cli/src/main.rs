@@ -20,7 +20,7 @@ use telegnosis_ai::AiAdapter;
 use telegnosis_core::sampler::{Grid, SamplerKind};
 use telegnosis_core::seed::Seed;
 use telegnosis_core::synthesize::synthesize_weights;
-use telegnosis_node::{Node, PeerRef};
+use telegnosis_node::{IngestOutcome, Node, PeerRef};
 use telegnosis_protocol::crypto::{fingerprint8, Identity};
 use telegnosis_protocol::payload::*;
 use telegnosis_protocol::{now_ms, validate_received, MessageType};
@@ -148,16 +148,16 @@ impl Config {
         if self.transmission.allow_send && self.transmission.rate_limit_per_minute == 0 {
             errs.push("transmission.rate_limit_per_minute must be > 0".into());
         }
-        if self.transmission.max_frame_size == 0 || self.transmission.max_frame_size > 4096 {
-            errs.push("transmission.max_frame_size must be 1..=4096".into());
+        if !(256..=4096).contains(&self.transmission.max_frame_size) {
+            errs.push("transmission.max_frame_size must be 256..=4096".into());
         }
         if self.transmission.duty_cycle_pct > 100 {
             errs.push("transmission.duty_cycle_pct must be 0..=100".into());
         }
         for (name, t) in &self.transports {
-            if !(64..=65_507).contains(&t.mtu) {
+            if !(256..=65_507).contains(&t.mtu) {
                 errs.push(format!(
-                    "transport {name}: mtu must be 64..=65507, got {}",
+                    "transport {name}: mtu must be 256..=65507, got {}",
                     t.mtu
                 ));
             }
@@ -576,9 +576,9 @@ async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
                 .join(", ")
         )
     })?;
-    if !(64..=65_507).contains(&t.mtu) {
+    if !(256..=65_507).contains(&t.mtu) {
         bail!(
-            "transport '{which}' mtu must be 64..=65507, got {} (reject 0 or oversized allocations)",
+            "transport '{which}' mtu must be 256..=65507, got {} (min 256 fits envelopes, ACKs, and fragmentation)",
             t.mtu
         );
     }
@@ -849,33 +849,31 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
                 continue;
             }
         };
-        // validate + persist (fragments are buffered until reassembled)
-        let complete = match node.handle_inbound(&frame) {
-            Ok(Some(w)) => w,
-            Ok(None) => continue,
+        // validate + persist (fragments buffered until reassembled; duplicates still re-ACKed)
+        let (complete, is_new) = match node.ingest_inbound(&frame) {
+            Ok(IngestOutcome::Delivered(w)) => (w, true),
+            Ok(IngestOutcome::Duplicate(w)) => (w, false),
+            Ok(IngestOutcome::BufferedFragment) => continue,
             Err(e) => {
                 println!("(rejected: {e})");
                 continue;
             }
         };
-        if let Err(e) = print_message(&complete) {
-            println!("(display error: {e})");
-        }
-        // Acknowledge direct, non-broadcast messages that requested an ACK, and only
-        // when transmission is enabled for this node (receive-only never transmits).
-        if cfg.transmission.allow_send {
-            if let Ok(env) = telegnosis_protocol::decode_envelope(&complete) {
-                if env.header.flags & telegnosis_protocol::FLAG_ACK_REQUESTED != 0
-                    && !env.header.is_broadcast()
-                {
-                    if let Err(e) = node
-                        .send_ack(&mut t, env.header.sender, env.header.msg_id)
-                        .await
-                    {
-                        println!("(ack send error: {e})");
-                    }
-                }
+        if is_new {
+            if let Err(e) = print_message(&complete) {
+                println!("(display error: {e})");
             }
+        } else {
+            println!("(duplicate retransmission received)");
+        }
+        // Re-ACK both new and duplicate arrivals of ACK_REQUESTED direct messages so a
+        // lost ACK never strands the sender's ARQ outbox. Never transmit when receive-only.
+        maybe_send_ack(&cfg, &mut node, &mut t, &complete).await;
+        if !is_new {
+            if once {
+                break;
+            }
+            continue;
         }
         // AI decision (no auto-transmission; drafts only)
         if let Some(adapter) = ai.as_mut() {
@@ -934,6 +932,21 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+async fn maybe_send_ack(cfg: &Config, node: &mut Node, t: &mut TransportKind, wire: &[u8]) {
+    if !cfg.transmission.allow_send {
+        return;
+    }
+    if let Ok(env) = telegnosis_protocol::decode_envelope(wire) {
+        if env.header.flags & telegnosis_protocol::FLAG_ACK_REQUESTED != 0
+            && !env.header.is_broadcast()
+        {
+            if let Err(e) = node.send_ack(t, env.header.sender, env.header.msg_id).await {
+                println!("(ack send error: {e})");
+            }
+        }
+    }
 }
 
 /// Decode a stored envelope allowing expiry to have passed since ingest, but

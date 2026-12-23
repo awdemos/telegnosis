@@ -62,7 +62,7 @@ pub fn default_mtu_for(kind: &str) -> usize {
     match kind {
         "loopback" => 512,
         "udp" => 512,
-        "serial" => 128,
+        "serial" => 256,
         "lossy" => 256,
         _ => DEFAULT_MTU,
     }

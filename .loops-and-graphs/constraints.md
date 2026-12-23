@@ -81,3 +81,23 @@ This file records accepted constraints from adversarial review waves so later sp
 - CONSTRAINT: FNV-1a synthesis digest order is `seed_bytes || sampler_digest_id (0..=3 #[repr(u8)]) || quantized` and spec/docs state this exact order. Dev profile pins opt-level 2 for crypto dependency crates (`ed25519-dalek`, `curve25519-dalek`, `x25519-dalek`, `chacha20poly1305`, `sha2`).
   EVIDENCE: `docs/protocol.md` §2, `sampler.rs` `#[repr(u8)]`, golden digest test passing, node tests faster in dev profile.
   SCOPE: `telegnosis-core`, `Cargo.toml`, docs.
+
+- CONSTRAINT: Receivers must re-ACK duplicate ARQ retransmissions of direct `FLAG_ACK_REQUESTED` messages without inserting duplicate inbox entries. `ingest_inbound` returns `IngestOutcome::{Delivered, BufferedFragment, Duplicate}`; `handle_inbound` wrapper maps Duplicate to `Err(Duplicate)`. `cmd_listen` calls `maybe_send_ack` for both Delivered and Duplicate when `allow_send=true`.
+  EVIDENCE: `ingest_outcome_distinguishes_duplicate_for_reak_and_handle_inbound_compat_kept`, `listener_reacks_duplicate_retransmission_without_duplicate_inbox`.
+  SCOPE: `telegnosis-node` ingest API, `telegnosis-cli` listen loop.
+
+- CONSTRAINT: Outbox retries claim at most 4 entries and 64 frames per `retry_outbox` call with `next_retry_ms` set to lease expiry while claimed; Phase 2 circuit-breaks after 3 consecutive first-frame failures and Phase 3 releases unprocessed leases without attempts increments. Per-entry `max_attempts` stored on `OutboxEntry` governs expiry across handles. `send_payload` never runs retries before its own frames or before `RateLimited`/`OutboxFull` checks.
+  EVIDENCE: `per_entry_max_attempts_not_clobbered_by_other_handle_policy`, `retry_claim_lease_prevents_double_pick_under_slow_phase2`, `outbox_full_checked_before_any_frames_sent`.
+  SCOPE: `telegnosis-node` outbox/ARQ.
+
+- CONSTRAINT: Unix `StdioAiAdapter` uses thread-free nonblocking `O_NONBLOCK` pipes + `libc::poll` with absolute deadline on calling thread and closes parent pipe handles before process-group cleanup; unbounded `worker.join()` forbidden. Real serial `real::SerialPort` restores `O_NONBLOCK` with bounded `libc::write`+`poll` deadlines (1.5s) and poll hangup detection mapping BrokenPipe to `TransportError::Closed`.
+  EVIDENCE: `setsid_escapee_cannot_hang_adapter_or_leak_threads`, `large_write_to_stalled_pty_is_bounded_per_call`, `pty_master_close_maps_to_closed_transport_error`.
+  SCOPE: `telegnosis-ai/src/stdio.rs`, `telegnosis-transport/src/serial.rs`.
+
+- CONSTRAINT: Protocol `encrypt_with_identity` rejects `FLAG_FRAGMENT`/`FLAG_ENCRYPTED` inputs; `decrypt_envelope_payload` checks payload <= `MAX_PAYLOAD_LEN` before `encode_envelope` and rejects `FLAG_FRAGMENT`. Node ingest rejects `FLAG_ENCRYPTED` and inner `FLAG_FRAGMENT` and enforces outer fragment horizon `<= max_accepted_ttl_ms`. Config `mtu` must be `256..=65507` and `max_frame_size` `256..=4096`.
+  EVIDENCE: `wave3_encrypt_decrypt_flag_and_size_guards_no_panic`, `outer_horizon_and_encrypted_flags_rejected_at_node_ingest`, `serial_example_configs_validate_and_tiny_mtu_rejected`.
+  SCOPE: `telegnosis-protocol`, `telegnosis-node`, `telegnosis-cli`.
+
+- CONSTRAINT: State temp files use `open_unique_tmp` retry loop on `create_new` collisions (only unlinking files we created), stale `.state.json.*.tmp` files swept under `node.lock`, aged secret temps swept at create, and hex `identity.secret` trailing whitespace trimmed after exact 32-byte raw check. `Cargo.lock` serde 1.0.230 / serde_json 1.0.157 / pin-project-lite 0.2.19 (no yanked crates); `cargo audit` clean with documented RUSTSEC-2026-0620 ignore. Partial reassembly is per-`Node`-instance RAM (documented).
+  EVIDENCE: `state_tmp_orphans_swept_under_lock_and_open_trims_hex_secret`, `cargo audit --no-fetch` exit 0, Windows cross-target `cargo check` with `-D warnings` passing.
+  SCOPE: `telegnosis-node` persistence, `Cargo.lock`, `.cargo/audit.toml`, docs.
