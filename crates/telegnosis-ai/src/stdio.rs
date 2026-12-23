@@ -7,16 +7,28 @@
 //!   request:  {"op":"on_message","msg_id":"...","type":3,"sender":"...","text":"...","has_seed":false}
 //!   response: {"decision":"reply_draft","text":"..."}
 //!
-//! Any mismatch or failure is a clean AiError, never a panic.
+//! Child stderr is discarded, stdout lines are bounded, and an overall deadline
+//! kills and reaps the child so a misbehaving AI process can never hang the
+//! listener or fill an unread pipe buffer. Any failure is a clean AiError.
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::io::{BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::{AiAdapter, AiDecision, AiDecisionKind, AiError, AiInbound};
+
+/// Default maximum time to wait for a child AI response.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Grace period for a child that already wrote a response line to exit on its own.
+const EXIT_GRACE: Duration = Duration::from_millis(200);
+/// Maximum response line size (1 MiB).
+const MAX_RESPONSE_LINE: usize = 1_048_576;
 
 pub struct StdioAiAdapter {
     program: String,
     args: Vec<String>,
+    timeout: Duration,
 }
 
 impl StdioAiAdapter {
@@ -24,60 +36,20 @@ impl StdioAiAdapter {
         Self {
             program: program.to_string(),
             args,
+            timeout: DEFAULT_TIMEOUT,
         }
     }
-}
 
-impl AiAdapter for StdioAiAdapter {
-    fn name(&self) -> &str {
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(10));
+        self
+    }
+
+    pub fn name(&self) -> &str {
         "stdio"
     }
 
-    fn on_message(&mut self, msg: &AiInbound) -> Result<AiDecision, AiError> {
-        let request = serde_json::json!({
-            "op": "on_message",
-            "msg_id": msg.msg_id_hex,
-            "type": msg.msg_type,
-            "sender": msg.sender_fingerprint_hex,
-            "text": msg.text,
-            "has_seed": msg.seed.is_some(),
-            "has_readout": msg.readout_available,
-        });
-        let stdin_data =
-            serde_json::to_string(&request).map_err(|e| AiError::BadResponse(e.to_string()))?;
-        let output = Command::new(&self.program)
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| AiError::Unavailable(format!("spawn failed: {}", e)))?;
-        let mut child = output;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AiError::Unavailable("child stdin missing".into()))?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AiError::Unavailable("child stdout missing".into()))?;
-        let stdin_handle = std::thread::spawn(move || {
-            let _ = stdin.write_all(stdin_data.as_bytes());
-            let _ = stdin.write_all(b"\n");
-            let _ = stdin.flush();
-        });
-        let mut reader = BufReader::new(&mut stdout);
-        let mut line = String::new();
-        // Read at most 8KB from stdout
-        let _ = reader.by_ref().take(8192).read_line(&mut line);
-        let _ = stdin_handle.join();
-        let status = child.wait().map_err(|e| AiError::Internal(e.to_string()))?;
-        if !status.success() {
-            return Err(AiError::Unavailable(format!(
-                "child exited with {}",
-                status
-            )));
-        }
+    fn decide_from_line(&self, line: &str) -> Result<AiDecision, AiError> {
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| AiError::BadResponse(format!("bad json: {}", e)))?;
         let decision_raw = parsed
@@ -98,21 +70,161 @@ impl AiAdapter for StdioAiAdapter {
                 .get("text")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
-            seed_announcement: None, // seed announcements are always operator-gated; AI cannot set one
+            seed_announcement: None,
         })
     }
 }
 
-use std::io::Read;
+impl AiAdapter for StdioAiAdapter {
+    fn name(&self) -> &str {
+        self.name()
+    }
+
+    fn on_message(&mut self, msg: &AiInbound) -> Result<AiDecision, AiError> {
+        let request = serde_json::json!({
+            "op": "on_message",
+            "msg_id": msg.msg_id_hex,
+            "type": msg.msg_type,
+            "sender": msg.sender_fingerprint_hex,
+            "text": msg.text,
+            "has_seed": msg.seed.is_some(),
+            "has_readout": msg.readout_available,
+        });
+        let stdin_data =
+            serde_json::to_string(&request).map_err(|e| AiError::BadResponse(e.to_string()))?;
+
+        let mut child = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| AiError::Unavailable(format!("spawn failed: {e}")))?;
+
+        let mut stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                reap_child(&mut child);
+                return Err(AiError::Unavailable("child stdin missing".into()));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                reap_child(&mut child);
+                return Err(AiError::Unavailable("child stdout missing".into()));
+            }
+        };
+
+        // Worker thread performs blocking pipe I/O. It exits once one complete
+        // line (up to MAX_RESPONSE_LINE bytes) or EOF is read, so it never
+        // deadlocks on child exit. The parent retains ownership of `child` and
+        // can kill/reap it on timeout.
+        let (tx, rx) = mpsc::channel::<Result<String, AiError>>();
+        std::thread::spawn(move || {
+            let res = run_pipe_io(&mut stdin, stdout, &stdin_data);
+            let _ = tx.send(res);
+        });
+
+        match rx.recv_timeout(self.timeout) {
+            Ok(Ok(line)) => {
+                let natural_status = wait_briefly(&mut child, EXIT_GRACE);
+                match natural_status {
+                    Some(status) if status.success() => {}
+                    Some(status) => {
+                        reap_child(&mut child);
+                        return Err(AiError::Unavailable(format!("child exited with {status}")));
+                    }
+                    None => {
+                        // Child printed a complete line but stayed alive: reap it
+                        // best-effort and use the response line it already produced.
+                        reap_child(&mut child);
+                    }
+                }
+                self.decide_from_line(&line)
+            }
+            Ok(Err(e)) => {
+                reap_child(&mut child);
+                Err(e)
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                reap_child(&mut child);
+                Err(AiError::Unavailable(format!(
+                    "child timed out after {:?}",
+                    self.timeout
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                reap_child(&mut child);
+                Err(AiError::Internal("AI worker thread disconnected".into()))
+            }
+        }
+    }
+}
+
+fn run_pipe_io(
+    stdin: &mut impl Write,
+    stdout: impl Read,
+    stdin_data: &str,
+) -> Result<String, AiError> {
+    stdin
+        .write_all(stdin_data.as_bytes())
+        .and_then(|()| stdin.write_all(b"\n"))
+        .and_then(|()| stdin.flush())
+        .map_err(|e| AiError::Unavailable(format!("stdin write failed: {e}")))?;
+
+    let mut reader = BufReader::new(stdout);
+    let mut line = Vec::with_capacity(256);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|e| AiError::BadResponse(format!("stdout read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if let Some(pos) = chunk[..n].iter().position(|b| *b == b'\n') {
+            line.extend_from_slice(&chunk[..=pos]);
+            if line.len() > MAX_RESPONSE_LINE {
+                return Err(AiError::BadResponse("response line exceeds 1 MiB".into()));
+            }
+            break;
+        }
+        line.extend_from_slice(&chunk[..n]);
+        if line.len() > MAX_RESPONSE_LINE {
+            return Err(AiError::BadResponse("response line exceeds 1 MiB".into()));
+        }
+    }
+    String::from_utf8(line).map_err(|e| AiError::BadResponse(format!("response is not utf-8: {e}")))
+}
+
+fn wait_briefly(child: &mut Child, grace: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn reap_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn bad_program_is_clean_error() {
-        let mut a = StdioAiAdapter::new("/nonexistent/binary-xyz", vec![]);
-        let msg = AiInbound {
+    fn sample_msg() -> AiInbound {
+        AiInbound {
             msg_id_hex: "aa".into(),
             msg_type: 3,
             sender_fingerprint_hex: "bb".into(),
@@ -120,8 +232,66 @@ mod tests {
             seed: None,
             seed_sampler: None,
             readout_available: false,
-        };
-        let err = a.on_message(&msg).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn bad_program_is_clean_error() {
+        let mut a = StdioAiAdapter::new("/nonexistent/binary-xyz", vec![]);
+        let err = a.on_message(&sample_msg()).unwrap_err();
         assert!(matches!(err, AiError::Unavailable(_)));
+    }
+
+    #[test]
+    fn heavy_stderr_output_does_not_deadlock() {
+        let script = "i=0; while [ $i -lt 3000 ]; do printf '012345678901234567890123456789012345678901234567890123456789012345\\n' >&2; i=$((i+1)); done; printf '{\"decision\":\"ignore\"}\\n'";
+        let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.into()])
+            .with_timeout(Duration::from_secs(5));
+        let d = a.on_message(&sample_msg()).expect("heavy stderr ok");
+        assert_eq!(d.kind, AiDecisionKind::Ignore);
+    }
+
+    #[test]
+    fn child_hanging_after_response_line_does_not_hang_adapter() {
+        let script = "printf '{\"decision\":\"ignore\"}\\n'; sleep 30";
+        let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.into()])
+            .with_timeout(Duration::from_secs(5));
+        let start = Instant::now();
+        let d = a.on_message(&sample_msg()).expect("response used");
+        assert_eq!(d.kind, AiDecisionKind::Ignore);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn partial_output_without_newline_times_out_cleanly() {
+        let script = "printf '{\"decision\":\"ignore\"'; sleep 30";
+        let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.into()])
+            .with_timeout(Duration::from_millis(300));
+        let start = Instant::now();
+        let err = a.on_message(&sample_msg()).unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn large_200k_response_line_does_not_deadlock() {
+        let script = "printf '{\"decision\":\"reply_draft\",\"text\":\"'; head -c 200000 /dev/zero | tr '\\0' 'A'; printf '\"}\\n'";
+        let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.into()])
+            .with_timeout(Duration::from_secs(5));
+        let d = a.on_message(&sample_msg()).expect("large response ok");
+        assert_eq!(d.kind, AiDecisionKind::ReplyDraft);
+        assert_eq!(d.text.map(|t| t.len()), Some(200_000));
+    }
+
+    #[test]
+    fn silent_forever_child_is_killed_at_deadline() {
+        // Child writes nothing and sleeps forever -> bounded timeout, no lingering child.
+        let script = "sleep 30";
+        let mut a = StdioAiAdapter::new("/bin/sh", vec!["-c".into(), script.into()])
+            .with_timeout(Duration::from_millis(250));
+        let start = Instant::now();
+        let err = a.on_message(&sample_msg()).unwrap_err();
+        assert!(matches!(err, AiError::Unavailable(_)));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

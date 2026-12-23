@@ -12,6 +12,7 @@ pub struct UdpTransport {
     peer: SocketAddr,
     name: String,
     mtu: usize,
+    recv_buf: Vec<u8>,
 }
 
 impl UdpTransport {
@@ -21,12 +22,19 @@ impl UdpTransport {
         peer: SocketAddr,
         mtu: usize,
     ) -> std::io::Result<Self> {
+        if mtu == 0 || mtu > 65_507 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("udp mtu must be 1..=65507, got {mtu}"),
+            ));
+        }
         let socket = UdpSocket::bind(local).await?;
         Ok(Self {
             socket,
             peer,
             name: name.to_string(),
             mtu,
+            recv_buf: vec![0u8; mtu],
         })
     }
 }
@@ -66,14 +74,12 @@ impl Transport for UdpTransport {
     }
 
     async fn recv(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
-        let mut buf = vec![0u8; self.mtu];
         let (n, _) = self
             .socket
-            .recv_from(&mut buf)
+            .recv_from(&mut self.recv_buf)
             .await
             .map_err(|e| TransportError::Io(e.to_string()))?;
-        buf.truncate(n);
-        Ok(Some(buf))
+        Ok(Some(self.recv_buf[..n].to_vec()))
     }
 }
 

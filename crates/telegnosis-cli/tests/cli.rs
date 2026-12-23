@@ -293,3 +293,176 @@ fn udp_two_process_send_listen_and_outbox_safety() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn config_validate_rejects_bad_mtu_probabilities_latency_and_baud() {
+    let base = tmp_dir("bad-configs");
+    let mk = |transmission_extra: serde_json::Value, transport: serde_json::Value| {
+        let mut cfg = serde_json::json!({
+            "version": 1,
+            "dir": base.join("node").to_string_lossy().to_string(),
+            "transmission": transmission_extra,
+            "transports": { "t": transport },
+            "ai": { "enabled": false }
+        });
+        cfg["transmission"]["allow_send"] = serde_json::json!(false);
+        cfg
+    };
+    let cases = [
+        mk(
+            serde_json::json!({"max_frame_size": 256}),
+            serde_json::json!({"kind": "udp", "local": "127.0.0.1:0", "peer": "127.0.0.1:1", "mtu": 0}),
+        ),
+        mk(
+            serde_json::json!({"max_frame_size": 256}),
+            serde_json::json!({"kind": "udp", "local": "127.0.0.1:0", "peer": "127.0.0.1:1", "mtu": 10_000_000_000u64}),
+        ),
+        mk(
+            serde_json::json!({"max_frame_size": 256}),
+            serde_json::json!({"kind": "serial", "port": "/dev/null", "baud": 0, "mtu": 128}),
+        ),
+        mk(
+            serde_json::json!({"max_frame_size": 256}),
+            serde_json::json!({"kind": "lossy", "loss_pct": 5.0, "mtu": 256}),
+        ),
+        mk(
+            serde_json::json!({"max_frame_size": 256}),
+            serde_json::json!({"kind": "lossy", "corrupt_pct": -2.0, "mtu": 256}),
+        ),
+        mk(
+            serde_json::json!({"max_frame_size": 256}),
+            serde_json::json!({"kind": "lossy", "latency_ms": u64::MAX, "mtu": 256}),
+        ),
+    ];
+    for (i, cfg) in cases.iter().enumerate() {
+        let p = base.join(format!("bad-{i}.json"));
+        std::fs::write(&p, serde_json::to_string(cfg).unwrap()).unwrap();
+        let out = bin()
+            .args(["config-validate", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "case {i} must be invalid: {cfg}");
+    }
+    // listen and send must also reject invalid configs (not just config-validate).
+    let bad_mtu_cfg = base.join("bad-1.json");
+    let out = bin()
+        .args(["--config", bad_mtu_cfg.to_str().unwrap(), "listen"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "listen must reject invalid mtu config"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn listener_survives_hostile_signed_packets_and_only_delivers_valid_message() {
+    use telegnosis_protocol::{build_message, MessageType};
+
+    let base = tmp_dir("hostile-listen");
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_a = s1.local_addr().unwrap().to_string();
+    let addr_b = s2.local_addr().unwrap().to_string();
+    drop(s1);
+    drop(s2);
+
+    let cfg_a = write_udp_config(&dir_a, &addr_a, &addr_b, false);
+    init_node_in(&cfg_a);
+
+    let mut listener = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn listener");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    // Fire hostile signed packets from arbitrary throwaway keys via raw UDP.
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target: std::net::SocketAddr = addr_a.parse().unwrap();
+    let hostile_payloads: Vec<(MessageType, Vec<u8>)> = vec![
+        (MessageType::Text, vec![0xFF, 0xFE, 0xFD]),
+        (MessageType::SeedAnnouncement, vec![1, 2, 3]),
+        (MessageType::Error, vec![1, 0xFF]),
+    ];
+    for (mt, pl) in hostile_payloads {
+        let wire = build_message(
+            mt,
+            pl,
+            &telegnosis_protocol::Identity::generate(),
+            None,
+            0,
+            60_000,
+            1,
+            telegnosis_protocol::now_ms(),
+        )
+        .unwrap()
+        .to_wire_bytes();
+        sock.send_to(&wire, target).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        listener.try_wait().unwrap().is_none(),
+        "listener must NOT exit on hostile packets"
+    );
+
+    // Now a real valid message should complete and exit --once cleanly with code 0.
+    let good = build_message(
+        MessageType::Text,
+        b"still alive after hostile traffic".to_vec(),
+        &telegnosis_protocol::Identity::generate(),
+        None,
+        0,
+        60_000,
+        99,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    sock.send_to(&good, target).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let output = loop {
+        if let Some(_s) = listener.try_wait().unwrap() {
+            break listener.wait_with_output().unwrap();
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = listener.kill();
+            panic!("listener did not deliver valid message after hostile traffic");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("still alive after hostile traffic"),
+        "expected valid text in listener output: {stdout}"
+    );
+
+    let list_out = bin()
+        .args(["--config", &cfg_a, "messages", "list"])
+        .output()
+        .unwrap();
+    let list_text = String::from_utf8_lossy(&list_out.stdout);
+    let count = list_text.lines().filter(|l| l.contains("text")).count();
+    assert_eq!(
+        count, 1,
+        "only the valid text should be in inbox: {list_text}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

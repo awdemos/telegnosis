@@ -73,7 +73,7 @@ Put `target/debug` on `PATH` to run `telegnosis ...` directly, or use `cargo run
 
 - **Default: receive-only.** Transmission requires `transmission.allow_send = true` in the config file and an explicit `send-text` or `send-seed` command.
 - CLI sends enforce `transmission.rate_limit_per_minute` (sliding 60-second window, persisted across restarts). Frames larger than `transmission.max_frame_size` or the transport MTU are fragmented (up to 64 fragments per message).
-- Failed sends are stored in a bounded persistent outbox (256 entries, exponential backoff, 4 attempts by default before being marked `expired`). Outbox retries run on subsequent sends.
+- Unacknowledged direct messages (and failed sends) are tracked in a bounded persistent outbox (256 entries, exponential backoff, 4 attempts by default before being marked `expired`) and retransmitted until an ACK arrives. Outbox retries run on subsequent sends and on a timer during `listen` when `allow_send = true`. Listeners with `allow_send = true` send ACKs for direct, non-broadcast messages that set `FLAG_ACK_REQUESTED`.
 - Operators are responsible for radio licensing, frequency authorization, satellite-provider rules, power limits, and applicable underwater-acoustic restrictions. Telegnosis Link implements no jamming, no interference, and no restriction bypass.
 - AI adapters never hold identity keys and only emit drafts. AI-originated autonomous transmission is not implemented by the protocol layer.
 
@@ -112,8 +112,8 @@ See `docs/protocol.md`. TL;DR:
 - 118-byte header + payload (≤ 4096 bytes) + Ed25519 signature (64 bytes) + CRC-32/IEEE (4 bytes): 186 bytes of overhead per envelope
 - A `SeedAnnouncement` message (0x06) carries 24 bytes of seed + sampler u8 + count u32 (+ 1 reserved byte)
 - A `Readout` message (0x07) carries 24 bytes of seed + sampler u8 + count u32 + INT8 weights
-- Fragmentation splits the signed envelope across up to `MAX_FRAGMENTS = 64` outer envelopes so each fits `min(transport MTU, max_frame_size)`; reassembly buffer cap is 8192 bytes (`MAX_REASSEMBLY_BUFFER`)
-- Replay protection: bounded in-memory guard seeded from persisted seen-IDs, so replay protection survives restarts
+- Fragmentation splits the signed envelope across up to `MAX_FRAGMENTS = 64` outer envelopes so each fits `min(transport MTU, max_frame_size)`. Reassembly is namespaced by sender and session, deduplicates by fragment index, and enforces the 8192-byte buffer cap per group on insertion plus a global group-memory cap.
+- Replay protection: bounded insertion-order guard (8,192 IDs) seeded from persisted seen-IDs, so replay protection survives restarts and never evicts by wall-clock timestamps. The reserved header byte must be 0, signatures cover raw received header bytes, and `expires_ms` must be strictly greater than `now`.
 
 ## Hardware adapters
 
@@ -122,7 +122,7 @@ See `docs/protocol.md`. TL;DR:
 | Loopback | Working, tested (in-process pair only) |
 | Lossy simulator | Working, tested (configurable latency/jitter/loss/dup/corrupt/reorder; in-process pair only) |
 | UDP | Working, tested on 127.0.0.1 and two OS processes |
-| Serial (radio/SDR, underwater acoustic, satellite) | Framing tested against FakeModem; real port support compiles under `--features serial`; **physical hardware NOT tested** |
+| Serial (radio/SDR, underwater acoustic, satellite) | Framing, partial-read buffering, and noise resync tested against FakeModem; real port support compiles under `--features serial`; **physical hardware NOT tested** |
 
 Real serial ports are enabled by `cargo build --release -p telegnosis-cli --features serial` (uses `serialport` without `libudev`). See `docs/hardware.md`.
 
@@ -144,14 +144,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (53 tests, all passing with default and `--all-features`):
+Test coverage (79 tests, all passing with default and `--all-features`):
 
-- Core / FNS (`telegnosis-core`): 11 tests (24-byte layout, compact string, samplers, determinism, golden digest)
-- Protocol (`telegnosis-protocol`): 16 tests (round trips, CRC, signatures, X25519/ChaCha20 encryption and low-order key rejection, fragmentation, replay, expiry)
-- Transport (`telegnosis-transport`): 9 tests (loopback, lossy profile, UDP, serial framing against FakeModem)
-- Node (`telegnosis-node`): 9 integration tests (0600 key files, overwrite refusal, restart persistence, replay across restarts, receive authz, rate limits across restarts, fragmented/reordered delivery, outbox retry and expiry, ACK validation)
-- AI adapters (`telegnosis-ai`): 3 tests (disabled, stdio protocol, bad program error)
-- CLI (`telegnosis-cli`): 5 integration tests (seed round trip, config validation, self-test, simulate-demo, two-process UDP send/listen with fragmentation plus receive-only and rate-limit checks)
+- Core / FNS (`telegnosis-core`): 12 tests (24-byte layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
+- Protocol (`telegnosis-protocol`): 22 tests (round trips, CRC, signatures, encryption and low-order key rejection, fragmentation, replay, expiry, reserved-byte tamper rejection, insertion-order replay eviction, reassembler byte caps, 20,000 random parser inputs and CRC-repaired mutation checks)
+- Transport (`telegnosis-transport`): 11 tests (loopback, lossy profile, UDP, serial framing, delayed partial serial reads without desync, noise prefix resync)
+- Node (`telegnosis-node`): 19 integration tests (0600 key files, overwrite refusal, restart persistence, replay across restarts, receive authz, rate limits across restarts, fragmented/reordered delivery, outbox retry/expiry/ACK clearing, cross-sender fragment injection resistance, replay-eviction flood resistance, concurrent multi-process state writes without lost updates, rollback on persist failure, peers cap, outbox-full pre-check, clock rollback, fragment-limit error purity, end-to-end silent fragment loss recovery via ARQ and ACK)
+- AI adapters (`telegnosis-ai`): 8 tests (disabled, mock adapter, bad program error, heavy stderr no deadlock, linger-after-response no hang, partial output timeout, 200 KB response line, silent-child kill deadline)
+- CLI (`telegnosis-cli`): 7 integration tests (seed round trip, config validation, self-test, simulate-demo, two-process UDP send/listen with fragmentation plus receive-only and rate-limit checks, invalid config rejection on listen/config-validate, listener survival after hostile signed packets)
 
 ## License
 

@@ -198,32 +198,49 @@ impl Transport for LossySimulator {
                 self.config.mtu
             )));
         }
+        let prob = |p: f32| {
+            if p.is_finite() {
+                p.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         // loss
-        if self.rng.random::<f32>() < self.config.loss_pct {
+        if self.rng.random::<f32>() < prob(self.config.loss_pct) {
             return Ok(()); // silently dropped
         }
         // duplicate
-        let copies = if self.rng.random::<f32>() < self.config.duplicate_pct {
+        let copies = if self.rng.random::<f32>() < prob(self.config.duplicate_pct) {
             2
         } else {
             1
         };
+        let jitter_cap = self.config.jitter_ms.min(60_000);
+        let base_latency = self.config.latency_ms.min(86_400_000);
         for _ in 0..copies {
             let mut bytes = frame.to_vec();
             // corruption
-            if self.rng.random::<f32>() < self.config.corrupt_pct && !bytes.is_empty() {
+            if self.rng.random::<f32>() < prob(self.config.corrupt_pct) && !bytes.is_empty() {
                 let idx = self.rng.random_range(0..bytes.len());
                 bytes[idx] ^= 0xFF;
             }
-            // latency + jitter
-            let latency = self.config.latency_ms + self.rng.random_range(0..=self.config.jitter_ms);
+            // latency + jitter (saturating so extreme configs never panic)
+            let jitter = if jitter_cap == 0 {
+                0
+            } else {
+                self.rng.random_range(0..=jitter_cap)
+            };
+            let latency = base_latency.saturating_add(jitter);
             // reorder: extra delay for some frames
-            let extra = if self.rng.random::<f32>() < self.config.reorder_pct {
-                self.rng.random_range(1..=self.config.jitter_ms.max(1))
+            let extra = if self.rng.random::<f32>() < prob(self.config.reorder_pct) {
+                self.rng.random_range(1..=jitter_cap.max(1))
             } else {
                 0
             };
-            let at = Instant::now() + Duration::from_millis(latency + extra);
+            let total_ms = latency.saturating_add(extra).min(86_400_000);
+            let at = Instant::now()
+                .checked_add(Duration::from_millis(total_ms))
+                .unwrap_or_else(Instant::now);
             self.outbound
                 .lock()
                 .unwrap()

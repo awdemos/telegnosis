@@ -23,12 +23,12 @@ pub use message::{
 pub use payload::{
     build_ack_payload, build_ai_payload, build_beacon_payload, build_error_payload,
     build_readout_payload, build_seed_payload, build_text_payload, parse_ack, parse_ai_payload,
-    parse_beacon, parse_error, parse_readout, parse_seed_announcement, parse_text, ParsedBeacon,
-    ParsedReadout, ParsedSeedAnnouncement,
+    parse_beacon, parse_error, parse_readout, parse_seed_announcement, parse_text,
+    validate_payload_schema, ParsedBeacon, ParsedReadout, ParsedSeedAnnouncement,
 };
 
 use rand_core::{OsRng, RngCore};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_ms() -> u64 {
@@ -50,19 +50,40 @@ fn random_session_id() -> [u8; 8] {
     id
 }
 
-/// Replay protection: bounded set of seen message IDs.
-#[derive(Default)]
+/// Replay protection: bounded set of seen message IDs with deterministic
+/// insertion-order eviction (never ordered by wall-clock timestamps).
+#[derive(Clone)]
 pub struct ReplayGuard {
     seen: HashMap<[u8; 16], u64>,
+    order: VecDeque<[u8; 16]>,
     capacity: usize,
+}
+
+impl Default for ReplayGuard {
+    fn default() -> Self {
+        Self::new(1_024)
+    }
 }
 
 impl ReplayGuard {
     pub fn new(capacity: usize) -> Self {
         ReplayGuard {
             seen: HashMap::new(),
-            capacity,
+            order: VecDeque::new(),
+            capacity: capacity.max(1),
         }
+    }
+
+    pub fn contains(&self, msg_id: &[u8; 16]) -> bool {
+        self.seen.contains_key(msg_id)
+    }
+
+    /// Insertion-ordered iterator over `(msg_id, first_seen_ms)`.
+    pub fn iter(&self) -> impl Iterator<Item = ([u8; 16], u64)> + '_ {
+        let seen = &self.seen;
+        self.order
+            .iter()
+            .filter_map(move |id| seen.get(id).map(|ts| (*id, *ts)))
     }
 
     /// Returns Ok(()) if this is a new message id; Err(Duplicate) otherwise.
@@ -70,23 +91,24 @@ impl ReplayGuard {
         if self.seen.contains_key(&msg_id) {
             return Err(ProtocolError::Duplicate);
         }
-        if self.seen.len() >= self.capacity {
-            if let Some((k, _)) = self
-                .seen
-                .iter()
-                .min_by_key(|(_, v)| *v)
-                .map(|(k, v)| (*k, *v))
-            {
-                self.seen.remove(&k);
+        while self.seen.len() >= self.capacity {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.seen.remove(&oldest);
+                }
+                None => break,
             }
         }
         self.seen.insert(msg_id, now_ms);
+        self.order.push_back(msg_id);
         Ok(())
     }
 
     pub fn prune(&mut self, now_ms: u64, ttl_ms: u64) {
         self.seen
             .retain(|_, first_seen| now_ms.saturating_sub(*first_seen) <= ttl_ms);
+        let seen = &self.seen;
+        self.order.retain(|id| seen.contains_key(id));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -162,16 +184,17 @@ pub fn validate_received(
     replay: Option<&mut ReplayGuard>,
 ) -> ProtocolResult<(MessageHeader, Vec<u8>)> {
     let env = decode_envelope(bytes)?;
-    let header_bytes = env.header.encode_header_bytes();
+    // Verify over the exact received header bytes so signature covers every byte.
+    let header_bytes = &bytes[..HEADER_LEN];
     if !crypto::verify(
-        &header_bytes,
+        header_bytes,
         &env.payload,
         &env.signature,
         &env.header.sender,
     ) {
         return Err(ProtocolError::BadSignature);
     }
-    if env.header.expires_ms > 0 && env.header.expires_ms < now_ms {
+    if env.header.expires_ms == 0 || env.header.expires_ms <= now_ms {
         return Err(ProtocolError::Expired);
     }
     if let Some(guard) = replay {
