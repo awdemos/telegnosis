@@ -183,6 +183,9 @@ pub fn parse_ack(payload: &[u8]) -> ProtocolResult<([u8; 16], u8)> {
     if payload.len() != 17 {
         return Err(ProtocolError::Malformed("ack payload must be 17 bytes"));
     }
+    if payload[16] > 1 {
+        return Err(ProtocolError::Malformed("ack status must be 0 or 1"));
+    }
     let mut id = [0u8; 16];
     id.copy_from_slice(&payload[0..16]);
     Ok((id, payload[16]))

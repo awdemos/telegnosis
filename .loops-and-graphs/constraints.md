@@ -101,3 +101,27 @@ This file records accepted constraints from adversarial review waves so later sp
 - CONSTRAINT: State temp files use `open_unique_tmp` retry loop on `create_new` collisions (only unlinking files we created), stale `.state.json.*.tmp` files swept under `node.lock`, aged secret temps swept at create, and hex `identity.secret` trailing whitespace trimmed after exact 32-byte raw check. `Cargo.lock` serde 1.0.230 / serde_json 1.0.157 / pin-project-lite 0.2.19 (no yanked crates); `cargo audit` clean with documented RUSTSEC-2026-0620 ignore. Partial reassembly is per-`Node`-instance RAM (documented).
   EVIDENCE: `state_tmp_orphans_swept_under_lock_and_open_trims_hex_secret`, `cargo audit --no-fetch` exit 0, Windows cross-target `cargo check` with `-D warnings` passing.
   SCOPE: `telegnosis-node` persistence, `Cargo.lock`, `.cargo/audit.toml`, docs.
+
+- CONSTRAINT: Replay/dedup in `Node` keys `ReplayGuard` by `scoped_msg_key(sender, msg_id)` (domain-separated SHA-256/16) so cross-sender `msg_id` copies cannot shadow another sender's message or trigger false re-ACK cancellation of victim ARQ. Same-sender duplicates return `IngestOutcome::Duplicate` without inbox insert.
+  EVIDENCE: `crates/telegnosis-node/tests/wave4.rs` (`cross_sender_msgid_collision_cannot_shadow_or_suppress_victim_payload`), `wave4_scoped_key_ack_status_and_reassembler_tie_order`.
+  SCOPE: `telegnosis-node` ingest, `telegnosis-protocol::crypto`.
+
+- CONSTRAINT: All ACKs (whether active outbox entries or already-cleared entries via persisted `sent_dests`) must be non-broadcast, `status == 0` (`parse_ack` rejects status > 1), and signed by original recipient; otherwise rejected without state mutation. Broadcast sends never create ARQ `OutboxEntry`s.
+  EVIDENCE: `post_clear_acks_enforce_status_and_original_signer`, `broadcast_never_enters_arq_outbox`.
+  SCOPE: `telegnosis-node` Ack handling and `send_payload`, `payload.rs`.
+
+- CONSTRAINT: Automatic ACKs are bounded by in-memory global token bucket (`ack_rate_per_minute` default 90, `ack_burst` 4; 0 disables ACKs) AND `send_reack` 500ms per-`(to,msg_id)` cooldown; `send_ack`/`send_reack` return `Result<bool>` (false when suppressed, never touch transport). `seq` uses 64-wide transactional block reservations (`seq_next`/`seq_end` local cursors not reset by `apply_persisted`) so ACKs do not fsync `state.json` per frame.
+  EVIDENCE: `ack_token_bucket_duplicate_cooldown_and_seq_block_reservation`.
+  SCOPE: `telegnosis-node` `send_ack_impl`, `alloc_seq_local`, `telegnosis-cli` `maybe_send_ack`.
+
+- CONSTRAINT: `Node` tracks `owned_claims` and `Drop`/`release_owned_claims` releases them; `cmd_listen` handles SIGINT via `tokio::signal::ctrl_c` (`tokio::select!`) and calls `release_owned_claims` on exit. Phase 1 of `retry_outbox` does not overwrite `next_retry_ms`. CLI rejects broadcast `once` exit on duplicates (`--once` breaks only on new Delivered or link close).
+  EVIDENCE: `aborted_retry_task_drop_releases_claims_for_immediate_restart`, `listen_once_survives_duplicate_until_new_message`.
+  SCOPE: `telegnosis-node` claim tracking, `telegnosis-cli` listen shutdown.
+
+- CONSTRAINT: `Node::create` holds exclusive `node.lock` (`open_and_lock_exclusive` bounded try_lock 10s timeout) for entire body, refuses to overwrite secret or wipe pre-existing `state.json`/`identity.public` without secret (`StateAlreadyExists`), writes public/state inside lock and installs secret last with parent dir fsync. `Node::open` only chmods secret when group/other bits nonzero (on open File handle, ctime unchanged otherwise). All state/key opens use `O_NONBLOCK` on Unix and verify `is_file()` before reading so FIFOs never block under lock. `identity.secret` aged tmp cleanup only runs when primary secret exists. `identity.public` file matches secret across concurrent creates.
+  EVIDENCE: `concurrent_create_locks_and_never_mismatches_public_and_refuses_state_wipe`, `fifo_special_files_rejected_without_blocking_or_sticking_lock`, `open_does_not_chmod_already_0600_secret_and_preserves_ctime`.
+  SCOPE: `telegnosis-node` filesystem and create/open/lock helpers.
+
+- CONSTRAINT: CLI uses non-panicking `tprintln!` (ignores BrokenPipe write errors) and coalesces `(rejected ...)` logs to at most ~2 summaries/sec. One-shot `send-text`/`send-seed` over UDP binds `local_ip:0` ephemeral local port so they work while `listen` holds config `local` port (running listener receives ACKs into shared state). `init`/`keys-generate` only use `default_config()` when no config source exists and run `validated()` on loaded configs. Config validation rejects empty `dir`/`port`/`program` and UDP local/peer port 0. `outbox list`/`outbox-list` CLI commands list pending outbox entries. `SerialTransport::recv` rejects `SerialIo::read` overreported counts with `TransportError::Io` instead of panicking.
+  EVIDENCE: CLI tests `init_strict_config_errors_and_clean_default_fallback`, `send_text_while_own_listener_holds_port_and_acks_clear_shared_outbox`, `closed_stdout_pipe_and_unread_pipe_flood_do_not_crash_or_wedge_listener`, `outbox_list_and_strict_empty_config_values`, transport test `serial_io_overreported_count_returns_error_not_panic`.
+  SCOPE: `telegnosis-cli`, `telegnosis-transport/src/serial.rs`.

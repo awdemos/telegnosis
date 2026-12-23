@@ -50,6 +50,11 @@ const CLAIM_LEASE_MS: u64 = 120_000;
 const MAX_RETRY_BATCH_ENTRIES: usize = 4;
 const MAX_RETRY_BATCH_FRAMES: usize = 64;
 const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const LOCK_TIMEOUT_MS: u64 = 10_000;
+const SEQ_BLOCK_SIZE: u32 = 64;
+const REACK_COOLDOWN_MS: u64 = 500;
+const DEFAULT_ACK_RATE_PER_MINUTE: u32 = 90;
+const DEFAULT_ACK_BURST: u32 = 4;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CLAIM_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -90,6 +95,8 @@ pub enum NodeError {
     Transport(String),
     #[error("invalid ack: {0}")]
     InvalidAck(String),
+    #[error("state files exist without identity.secret at {0} (refusing to wipe inbox/outbox/replay); move them aside or use a fresh directory")]
+    StateAlreadyExists(PathBuf),
 }
 
 /// A peer destination: full public key or 16-hex-character fingerprint.
@@ -197,6 +204,8 @@ struct PersistedState {
     #[serde(deserialize_with = "deserialize_seen_ids")]
     seen_ids: Vec<String>,
     sent_ids: Vec<String>,
+    #[serde(default)]
+    sent_dests: Vec<(String, [u8; 32])>,
     send_times: Vec<u64>,
 }
 
@@ -208,6 +217,7 @@ struct StateView<'a> {
     outbox: &'a [OutboxEntry],
     seen_ids: SeenIdsSer<'a>,
     sent_ids: &'a [String],
+    sent_dests: &'a [(String, [u8; 32])],
     send_times: &'a [u64],
 }
 
@@ -256,10 +266,19 @@ pub struct Node {
     pub inbox: Vec<InboxEntry>,
     pub outbox: Vec<OutboxEntry>,
     seq: u32,
+    seq_next: u32,
+    seq_end: u32,
     replay: ReplayGuard,
     sent_ids: Vec<String>,
+    sent_dests: Vec<(String, [u8; 32])>,
     send_times: Vec<u64>,
     reassembler: Reassembler,
+    pub ack_rate_per_minute: u32,
+    pub ack_burst: u32,
+    ack_tokens: f64,
+    ack_last_ms: u64,
+    recent_reacks: std::collections::HashMap<[u8; 16], u64>,
+    owned_claims: Vec<u64>,
 }
 
 impl fmt::Debug for Node {
@@ -290,27 +309,39 @@ impl Node {
         #[cfg(not(unix))]
         fs::create_dir_all(&dir)?;
         cleanup_aged_secret_tmps(&dir);
-        let secret_path = dir.join("identity.secret");
-        if secret_path.exists() || fs::symlink_metadata(&secret_path).is_ok() {
-            return Err(NodeError::IdentityExists(secret_path));
-        }
-        let identity = Identity::generate();
-        // Write re-creatable public/state files first; install secret LAST via an
-        // atomic no-clobber hard link so a failure never leaves a partial secret.
-        write_atomic(
-            &dir.join("identity.public"),
-            format!("{}\n", hex::encode(identity.public)).as_bytes(),
-        )?;
-        let state = PersistedState::default();
-        write_state_file(&dir, &state)?;
-        match write_secret_0600(&secret_path, &identity.secret) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+
+        // Hold exclusive node.lock for the whole creation so concurrent `init` runs
+        // serialize and a loser never overwrites winner's public/state files.
+        let lock_file = open_and_lock_exclusive(&dir, LOCK_TIMEOUT_MS)?;
+        let outcome = (|| -> Result<Self, NodeError> {
+            let secret_path = dir.join("identity.secret");
+            if secret_path.exists() || fs::symlink_metadata(&secret_path).is_ok() {
                 return Err(NodeError::IdentityExists(secret_path));
             }
-            Err(e) => return Err(NodeError::Io(e)),
-        }
-        Ok(Self::from_parts(dir, identity, state))
+            for name in ["identity.public", "state.json"] {
+                let p = dir.join(name);
+                if p.exists() || fs::symlink_metadata(&p).is_ok() {
+                    return Err(NodeError::StateAlreadyExists(p));
+                }
+            }
+            let identity = Identity::generate();
+            write_atomic(
+                &dir.join("identity.public"),
+                format!("{}\n", hex::encode(identity.public)).as_bytes(),
+            )?;
+            let state = PersistedState::default();
+            write_state_file(&dir, &state)?;
+            match write_secret_0600(&secret_path, &identity.secret) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(NodeError::IdentityExists(secret_path));
+                }
+                Err(e) => return Err(NodeError::Io(e)),
+            }
+            Ok(Self::from_parts(dir.clone(), identity, state))
+        })();
+        let _ = lock_file.unlock();
+        outcome
     }
 
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, NodeError> {
@@ -319,7 +350,15 @@ impl Node {
         if !secret_path.exists() {
             return Err(NodeError::IdentityMissing(secret_path));
         }
-        let raw = read_bounded(&secret_path, 1024)?;
+        let mut secret_file = open_regular_nonblocking(&secret_path)?;
+        let mut raw = Vec::new();
+        std::io::Read::by_ref(&mut secret_file)
+            .take(1025)
+            .read_to_end(&mut raw)
+            .map_err(NodeError::Io)?;
+        if raw.len() > 1024 {
+            return Err(NodeError::InvalidIdentityFile);
+        }
         let secret: [u8; 32] = if raw.len() == 32 {
             raw.try_into().map_err(|_| NodeError::InvalidIdentityFile)?
         } else {
@@ -337,7 +376,12 @@ impl Node {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600))?;
+            // Only chmod when group/other bits are set: avoids failing on read-only mounts
+            // or ACL-shared files and avoids touching ctime on normal opens.
+            let mode = secret_file.metadata()?.permissions().mode();
+            if mode & 0o077 != 0 {
+                secret_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
         }
         let identity = Identity::from_secret(secret);
         let state = read_state_file(&dir)?;
@@ -359,12 +403,23 @@ impl Node {
             inbox: Vec::new(),
             outbox: Vec::new(),
             seq: 0,
+            seq_next: 0,
+            seq_end: 0,
             replay: ReplayGuard::new(REPLAY_CAPACITY),
             sent_ids: Vec::new(),
+            sent_dests: Vec::new(),
             send_times: Vec::new(),
             reassembler: Reassembler::new(64),
+            ack_rate_per_minute: DEFAULT_ACK_RATE_PER_MINUTE,
+            ack_burst: DEFAULT_ACK_BURST,
+            ack_tokens: DEFAULT_ACK_BURST as f64,
+            ack_last_ms: now_ms(),
+            recent_reacks: std::collections::HashMap::new(),
+            owned_claims: Vec::new(),
         };
         node.apply_persisted(state);
+        node.seq_next = node.seq;
+        node.seq_end = node.seq;
         node
     }
 
@@ -438,7 +493,13 @@ impl Node {
         if sent_ids.len() > MAX_SENT_IDS {
             sent_ids.drain(0..sent_ids.len() - MAX_SENT_IDS);
         }
+        let mut sent_dests = state.sent_dests;
+        if sent_dests.len() > MAX_SENT_IDS {
+            sent_dests.drain(0..sent_dests.len() - MAX_SENT_IDS);
+        }
+        sent_dests.retain(|(id, _)| sent_ids.contains(id));
         self.sent_ids = sent_ids;
+        self.sent_dests = sent_dests;
         let mut send_times = state.send_times;
         if send_times.len() > 4_096 {
             send_times.drain(0..send_times.len() - 4_096);
@@ -455,6 +516,7 @@ impl Node {
             outbox: &self.outbox,
             seen_ids: SeenIdsSer(&self.replay),
             sent_ids: &self.sent_ids,
+            sent_dests: &self.sent_dests,
             send_times: &self.send_times,
         };
         let bytes = serde_json::to_vec(&view)?;
@@ -469,13 +531,7 @@ impl Node {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(R, bool), NodeError>,
     ) -> Result<R, NodeError> {
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.dir.join("node.lock"))?;
-        lock_file.lock()?;
+        let lock_file = open_and_lock_exclusive(&self.dir, LOCK_TIMEOUT_MS)?;
         sweep_state_tmp_files(&self.dir);
         let outcome = (|| {
             let state_path = self.dir.join("state.json");
@@ -587,6 +643,37 @@ impl Node {
             >= self.rate_limit_per_minute as usize
     }
 
+    fn alloc_seq_local(&mut self) -> (u32, bool) {
+        if self.seq_next < self.seq_end {
+            let s = self.seq_next;
+            self.seq_next = self.seq_next.wrapping_add(1);
+            (s, false)
+        } else {
+            // Reserve a 64-wide block from persisted disk high-water (`self.seq`).
+            let start = self.seq;
+            self.seq = self.seq.wrapping_add(SEQ_BLOCK_SIZE);
+            self.seq_next = start.wrapping_add(1);
+            self.seq_end = self.seq;
+            (start, true)
+        }
+    }
+
+    fn consume_ack_token(&mut self, now: u64) -> bool {
+        if self.ack_rate_per_minute == 0 {
+            return false;
+        }
+        let elapsed_s = now.saturating_sub(self.ack_last_ms) as f64 / 1000.0;
+        self.ack_last_ms = now;
+        let refill = elapsed_s * (self.ack_rate_per_minute as f64 / 60.0);
+        let burst = self.ack_burst.max(1) as f64;
+        self.ack_tokens = (self.ack_tokens + refill).min(burst);
+        if self.ack_tokens < 1.0 {
+            return false;
+        }
+        self.ack_tokens -= 1.0;
+        true
+    }
+
     pub async fn send_text<T: Transport>(
         &mut self,
         transport: &mut T,
@@ -633,8 +720,9 @@ impl Node {
                     limit: node.rate_limit_per_minute,
                 });
             }
-            let seq = node.seq;
-            let flags = if dest == [0u8; 32] {
+            let is_broadcast_dest = dest == [0u8; 32];
+            let (seq, _reserved_new) = node.alloc_seq_local();
+            let flags = if is_broadcast_dest {
                 0
             } else {
                 FLAG_ACK_REQUESTED
@@ -653,38 +741,45 @@ impl Node {
             let budget = mtu.min(node.max_frame_size);
             let frames = build_frames_for_budget(&msg, &wire, budget, &node.identity)?;
 
-            node.evict_expired_outbox();
-            let new_bytes: usize = frames.iter().map(|f| f.len()).sum();
-            if node.outbox.len() >= MAX_OUTBOX_ENTRIES
-                || node.outbox_frame_bytes().saturating_add(new_bytes) > MAX_OUTBOX_BYTES
-            {
-                return Err(NodeError::OutboxFull);
-            }
-
             let msg_id_hex = hex::encode(msg.header.msg_id);
-            node.outbox.push(OutboxEntry {
-                msg_id_hex: msg_id_hex.clone(),
-                frames: frames.clone(),
-                attempts: 1,
-                next_retry_ms: now.saturating_add(backoff_ms(node.base_backoff_ms, 1)),
-                last_error: None,
-                expired: node.max_attempts <= 1,
-                created_ms: now,
-                transport_label: node.transport_label.clone(),
-                dest,
-                claim_token: 0,
-                claim_until_ms: 0,
-                max_attempts: node.max_attempts,
-            });
+            // Broadcasts never get ARQ entries: they never request ACKs and cannot be ACKed.
+            if !is_broadcast_dest {
+                node.evict_expired_outbox();
+                let new_bytes: usize = frames.iter().map(|f| f.len()).sum();
+                if node.outbox.len() >= MAX_OUTBOX_ENTRIES
+                    || node.outbox_frame_bytes().saturating_add(new_bytes) > MAX_OUTBOX_BYTES
+                {
+                    return Err(NodeError::OutboxFull);
+                }
+                node.outbox.push(OutboxEntry {
+                    msg_id_hex: msg_id_hex.clone(),
+                    frames: frames.clone(),
+                    attempts: 1,
+                    next_retry_ms: now.saturating_add(backoff_ms(node.base_backoff_ms, 1)),
+                    last_error: None,
+                    expired: node.max_attempts <= 1,
+                    created_ms: now,
+                    transport_label: node.transport_label.clone(),
+                    dest,
+                    claim_token: 0,
+                    claim_until_ms: 0,
+                    max_attempts: node.max_attempts,
+                });
+            }
 
             node.seq = node.seq.wrapping_add(1);
             node.send_times
                 .retain(|t| *t <= now && now - *t < RATE_WINDOW_MS);
             node.send_times.push(now);
-            node.sent_ids.push(msg_id_hex);
+            node.sent_ids.push(msg_id_hex.clone());
+            node.sent_dests.push((msg_id_hex, dest));
             if node.sent_ids.len() > MAX_SENT_IDS {
                 let excess = node.sent_ids.len() - MAX_SENT_IDS;
                 node.sent_ids.drain(0..excess);
+            }
+            if node.sent_dests.len() > MAX_SENT_IDS {
+                let excess = node.sent_dests.len() - MAX_SENT_IDS;
+                node.sent_dests.drain(0..excess);
             }
             Ok(((msg, frames), true))
         })?;
@@ -718,15 +813,62 @@ impl Node {
         transport: &mut T,
         to: [u8; 32],
         acked_msg_id: [u8; 16],
-    ) -> Result<(), NodeError> {
+    ) -> Result<bool, NodeError> {
+        self.send_ack_impl(transport, to, acked_msg_id, false).await
+    }
+
+    /// Re-ACK for a duplicate ARQ retransmission: applies a per-message cooldown
+    /// (500ms) in addition to the global outbound ACK token bucket. Returns Ok(true)
+    /// if an ACK frame was sent, Ok(false) if suppressed by budget/cooldown.
+    pub async fn send_reack<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        to: [u8; 32],
+        acked_msg_id: [u8; 16],
+    ) -> Result<bool, NodeError> {
+        self.send_ack_impl(transport, to, acked_msg_id, true).await
+    }
+
+    async fn send_ack_impl<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        to: [u8; 32],
+        acked_msg_id: [u8; 16],
+        is_reack: bool,
+    ) -> Result<bool, NodeError> {
+        let now = now_ms();
+        if is_reack {
+            let key = telegnosis_protocol::scoped_msg_key(&to, &acked_msg_id);
+            self.recent_reacks
+                .retain(|_, ts| now.saturating_sub(*ts) < 10_000);
+            if self.recent_reacks.len() > 2_048 {
+                if let Some(oldest_key) = self
+                    .recent_reacks
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| *k)
+                {
+                    self.recent_reacks.remove(&oldest_key);
+                }
+            }
+            if let Some(last) = self.recent_reacks.get(&key) {
+                if now.saturating_sub(*last) < REACK_COOLDOWN_MS {
+                    return Ok(false);
+                }
+            }
+            self.recent_reacks.insert(key, now);
+        }
+        if !self.consume_ack_token(now) {
+            return Ok(false);
+        }
+
         let mtu = transport.mtu().await;
         let msg = self.with_transaction(|node| {
             let ack_wire_len = HEADER_LEN + 64 + 4 + 17;
             if ack_wire_len > mtu {
                 return Err(NodeError::FrameBudgetTooSmall(mtu));
             }
-            let seq = node.seq;
-            node.seq = node.seq.wrapping_add(1);
+            let (seq, reserved_new_block) = node.alloc_seq_local();
             let payload = build_ack_payload(acked_msg_id, 0);
             let msg = build_message(
                 MessageType::Ack,
@@ -738,13 +880,39 @@ impl Node {
                 seq,
                 now_ms(),
             )?;
-            Ok((msg, true))
+            // Persist seq block high-water only when a new 64-block was reserved.
+            Ok((msg, reserved_new_block))
         })?;
         let wire = msg.to_wire_bytes();
         transport
             .send(&wire)
             .await
-            .map_err(|e| NodeError::Transport(e.to_string()))
+            .map_err(|e| NodeError::Transport(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Best-effort release of outbox claim tokens owned by this handle (used by Drop
+    /// and graceful listener shutdown on SIGINT so restarts never wait out leases).
+    pub fn release_owned_claims(&mut self) -> Result<(), NodeError> {
+        if self.owned_claims.is_empty() {
+            return Ok(());
+        }
+        let res = self.with_transaction(|node| {
+            let mut changed = false;
+            let owned = node.owned_claims.clone();
+            for e in &mut node.outbox {
+                if e.claim_token != 0 && owned.contains(&e.claim_token) {
+                    e.claim_token = 0;
+                    e.claim_until_ms = 0;
+                    changed = true;
+                }
+            }
+            Ok(((), changed))
+        });
+        if res.is_ok() {
+            self.owned_claims.clear();
+        }
+        res
     }
 
     fn evict_expired_outbox(&mut self) {
@@ -819,9 +987,10 @@ impl Node {
                 let e = &mut node.outbox[idx];
                 e.claim_token = token;
                 e.claim_until_ms = now.saturating_add(CLAIM_LEASE_MS);
-                // Also push next_retry_ms forward so due filters do not treat it as due while leased.
-                e.next_retry_ms = e.claim_until_ms;
                 due.push((e.msg_id_hex.clone(), token, e.frames.clone()));
+            }
+            for (_, token, _) in &due {
+                node.owned_claims.push(*token);
             }
             let persist = !due.is_empty();
             Ok((due, persist))
@@ -877,6 +1046,8 @@ impl Node {
                     changed = true;
                 }
             }
+            let batch_tokens: Vec<u64> = batch.iter().map(|(_, t, _)| *t).collect();
+            node.owned_claims.retain(|t| !batch_tokens.contains(t));
             Ok(((), changed))
         })?;
 
@@ -950,15 +1121,19 @@ impl Node {
             );
         }
 
+        let scoped_key =
+            telegnosis_protocol::scoped_msg_key(&inner_header.sender, &inner_header.msg_id);
         let inserted = self.with_transaction(|node| {
-            if node.replay.contains(&inner_header.msg_id) {
+            if node.replay.contains(&scoped_key) {
                 return Ok((false, false));
             }
             if inner_header.msg_type == MessageType::Ack {
                 let (acked_id, status) = parse_ack(&inner_payload)?;
                 let ack_hex = hex::encode(acked_id);
-                if inner_header.is_broadcast() {
-                    return Err(NodeError::InvalidAck("broadcast ack refused".into()));
+                if inner_header.is_broadcast() || status != 0 {
+                    return Err(NodeError::InvalidAck(
+                        "broadcast or nonzero-status ack refused".into(),
+                    ));
                 }
                 if let Some(entry) = node.outbox.iter().find(|e| e.msg_id_hex == ack_hex) {
                     if entry.dest != inner_header.sender {
@@ -966,15 +1141,20 @@ impl Node {
                             "ack signer is not original recipient".into(),
                         ));
                     }
-                    if status != 0 {
-                        return Err(NodeError::InvalidAck("nonzero ack status".into()));
+                } else if let Some((_, recorded_dest)) =
+                    node.sent_dests.iter().find(|(id, _)| id == &ack_hex)
+                {
+                    if *recorded_dest != inner_header.sender {
+                        return Err(NodeError::InvalidAck(
+                            "ack signer is not original recipient".into(),
+                        ));
                     }
                 } else if !node.sent_ids.contains(&ack_hex) {
                     return Err(NodeError::UnknownAck);
                 }
                 node.outbox.retain(|e| e.msg_id_hex != ack_hex);
             }
-            node.replay.check(inner_header.msg_id, now)?;
+            node.replay.check(scoped_key, now)?;
             let sender = inner_header.sender;
             node.upsert_peer_at(sender, None, now);
             if matches!(
@@ -1013,6 +1193,14 @@ impl Node {
 
     pub fn record_inbound(&mut self, frame: Vec<u8>) -> Result<(), NodeError> {
         self.handle_inbound(&frame).map(|_| ())
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if !self.owned_claims.is_empty() {
+            let _ = self.release_owned_claims();
+        }
     }
 }
 
@@ -1083,14 +1271,62 @@ fn next_claim_token() -> u64 {
     }
 }
 
-fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, NodeError> {
-    let file = File::open(path)?;
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK prevents blocking in open(2) on FIFOs/special files; is_file() then rejects them.
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(NodeError::Io(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} is not a regular file", path.display()),
-        )));
+        ));
     }
+    Ok(file)
+}
+
+fn open_and_lock_exclusive(dir: &Path, timeout_ms: u64) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(dir.join("node.lock"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out after {timeout_ms}ms waiting for node.lock"),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+fn fsync_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(d) = File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, NodeError> {
+    let file = open_regular_nonblocking(path)?;
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -1164,10 +1400,15 @@ fn write_secret_0600(path: &Path, secret: &[u8; 32]) -> std::io::Result<()> {
         drop(file);
         // Atomic install that fails if destination exists (never overwrites keys).
         fs::hard_link(&tmp, path)?;
+        // Persist the directory entry for identity.secret BEFORE removing the temp link.
+        fsync_parent(path);
         Ok(())
     })();
     // Once hard_link succeeded, tmp cleanup is best-effort (sweep cleans stragglers).
-    let _ = fs::remove_file(&tmp);
+    if write_res.is_ok() {
+        let _ = fs::remove_file(&tmp);
+        fsync_parent(path);
+    }
     write_res
 }
 
@@ -1213,6 +1454,10 @@ fn sweep_state_tmp_files(dir: &Path) {
 
 /// Remove secret temp files older than 1 hour (never touches an active create).
 fn cleanup_aged_secret_tmps(dir: &Path) {
+    // Never delete candidate secret copies if the primary identity.secret is missing.
+    if !dir.join("identity.secret").exists() {
+        return;
+    }
     let now = std::time::SystemTime::now();
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
