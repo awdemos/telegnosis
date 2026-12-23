@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (134 tests on default features, 137 with `--all-features`; all passing):
+Test coverage (138 tests on default features, 141 with `--all-features`; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 30 tests (prior tests plus `created_ms < expires_ms` and library `validate_received` schema-before-replay/scoped guard checks)
-- Transport (`telegnosis-transport`): 17 default tests + 2 real PTY tests under `--all-features` (19 total with `--all-features`; covers UDP oversize datagram drop without truncation, MTU-bounded serial length prefix resync, serial driver count guard, nonblocking PTY write and hangup)
-- Node (`telegnosis-node`): 45 integration tests (prior tests plus `owned_claims` survival across failed Phase 3 persist and release, exact `seq` block high-water and wrap safety, partial-default `create` self-heal vs non-empty state protection and lock-held secret temp sweep, outer/inner fragment `msg_type` and `session_id` checks with relay outer support)
-- AI adapters (`telegnosis-ai`): 10 tests (thread-free nonblocking Unix `poll` adapter incl. `setsid` escapee, group orphan kill, timeouts, heavy stderr/stdout)
-- CLI (`telegnosis-cli`): 20 default tests (21 with `--all-features` incl. serial hangup non-zero exit; covers ANSI/OSC terminal escape escaping with raw inbox bytes preserved, negative compact `send-seed` without `--`, end-to-end `AiRequest` body forwarding and stdio JSON contract to an executable script, Ctrl-C graceful exit 0, serial hangup exit non-zero, plus prior workflow tests)
+- Protocol (`telegnosis-protocol`): 30 tests (prior tests plus fallible `build_ack_payload` status bounds, AI 4,094-byte body cap, schema `MAX_PAYLOAD_LEN` guard, full-inner-hash fragment group prefixes)
+- Transport (`telegnosis-transport`): 17 default tests + 2 real PTY tests under `--all-features` (19 total with `--all-features`)
+- Node (`telegnosis-node`): 46 integration tests (prior tests plus `seq` cursor rollback on failed transactions with cross-handle uniqueness, legacy raw `seen_ids` migration via inbox sender to `replay_version: 2`, loaded outbox frame envelope validation, direct O(1)-depth serde Visitors vs stack bombs on 128KB threads with legacy array compat, hashed fragment group prefix separation of structured msg_ids, retry batch 500ms wall budget with unprocessed lease release)
+- AI adapters (`telegnosis-ai`): 10 tests (thread-free nonblocking Unix adapter and `setsid` escapee bounds)
+- CLI (`telegnosis-cli`): 23 default tests (24 with `--all-features` incl. serial hangup exit status; prior tests plus `pubkey` command recovery when `identity.public` missing, custom transport key label renders kind, all crate manifest licenses match root LICENSE)
 
 ## License
 

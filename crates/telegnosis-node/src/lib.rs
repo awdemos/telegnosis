@@ -19,11 +19,11 @@ use telegnosis_core::sampler::SamplerKind;
 use telegnosis_core::seed::Seed;
 use telegnosis_protocol::crypto::{fingerprint8, sign_identity, Identity};
 use telegnosis_protocol::{
-    build_ack_payload, build_message, build_seed_payload, build_text_payload, encode_envelope,
-    now_ms, parse_ack, parse_fragment, serialize_fragment, validate_payload_schema,
-    validate_received, MessageHeader, MessageType, ProtocolError, Reassembler, ReplayGuard,
-    SignedMessage, FLAG_ACK_REQUESTED, FLAG_ENCRYPTED, FLAG_FRAGMENT, HEADER_LEN, MAX_ENVELOPE_LEN,
-    MAX_FRAGMENTS, MAX_PAYLOAD_LEN,
+    build_ack_payload, build_message, build_seed_payload, build_text_payload, decode_envelope,
+    encode_envelope, now_ms, parse_ack, parse_fragment, serialize_fragment,
+    validate_payload_schema, validate_received, MessageHeader, MessageType, ProtocolError,
+    Reassembler, ReplayGuard, SignedMessage, FLAG_ACK_REQUESTED, FLAG_ENCRYPTED, FLAG_FRAGMENT,
+    HEADER_LEN, MAX_ENVELOPE_LEN, MAX_FRAGMENTS, MAX_PAYLOAD_LEN,
 };
 use telegnosis_transport::Transport;
 use thiserror::Error;
@@ -54,6 +54,7 @@ const SEQ_BLOCK_SIZE: u32 = 64;
 const REACK_COOLDOWN_MS: u64 = 500;
 const DEFAULT_ACK_RATE_PER_MINUTE: u32 = 90;
 const DEFAULT_ACK_BURST: u32 = 8;
+const DEFAULT_LOCK_TIMEOUT_MS: u64 = 2_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CLAIM_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -206,6 +207,8 @@ struct PersistedState {
     #[serde(default)]
     sent_dests: Vec<(String, [u8; 32])>,
     send_times: Vec<u64>,
+    #[serde(default)]
+    replay_version: u32,
 }
 
 #[derive(Serialize)]
@@ -218,6 +221,7 @@ struct StateView<'a> {
     sent_ids: &'a [String],
     sent_dests: &'a [(String, [u8; 32])],
     send_times: &'a [u64],
+    replay_version: u32,
 }
 
 struct SeenIdsSer<'a>(&'a ReplayGuard);
@@ -338,7 +342,10 @@ impl Node {
                 fsync_parent(&dir);
             }
             let identity = Identity::generate();
-            let state = PersistedState::default();
+            let state = PersistedState {
+                replay_version: 2,
+                ..PersistedState::default()
+            };
             // Install secret FIRST: after it exists, Node::open always works (defaults state.json).
             match write_secret_0600(&secret_path, &identity.secret) {
                 Ok(()) => {}
@@ -451,12 +458,39 @@ impl Node {
     fn apply_persisted(&mut self, state: PersistedState) {
         let now = now_ms();
         let mut replay = ReplayGuard::new(REPLAY_CAPACITY);
-        for id_hex in &state.seen_ids {
-            if let Ok(bytes) = hex::decode(id_hex) {
-                if bytes.len() == 16 {
-                    let mut id = [0u8; 16];
-                    id.copy_from_slice(&bytes);
-                    let _ = replay.check(id, now);
+        if state.replay_version >= 2 {
+            for id_hex in &state.seen_ids {
+                if let Ok(bytes) = hex::decode(id_hex) {
+                    if bytes.len() == 16 {
+                        let mut id = [0u8; 16];
+                        id.copy_from_slice(&bytes);
+                        let _ = replay.check(id, now);
+                    }
+                }
+            }
+        } else {
+            // Legacy pre-scoped keys: recover sender from persisted inbox to migrate to scoped keys.
+            let mut senders_by_id: std::collections::HashMap<[u8; 16], [u8; 32]> =
+                std::collections::HashMap::new();
+            for e in &state.inbox {
+                if let Ok(bytes) = hex::decode(&e.envelope_hex) {
+                    if let Ok(env) = decode_envelope(&bytes) {
+                        senders_by_id
+                            .entry(env.header.msg_id)
+                            .or_insert(env.header.sender);
+                    }
+                }
+            }
+            for id_hex in &state.seen_ids {
+                if let Ok(bytes) = hex::decode(id_hex) {
+                    if bytes.len() == 16 {
+                        let mut raw_id = [0u8; 16];
+                        raw_id.copy_from_slice(&bytes);
+                        if let Some(sender) = senders_by_id.get(&raw_id) {
+                            let _ = replay
+                                .check(telegnosis_protocol::scoped_msg_key(sender, &raw_id), now);
+                        }
+                    }
                 }
             }
         }
@@ -496,7 +530,9 @@ impl Node {
             let e_bytes: usize = e.frames.iter().map(|f| f.len()).sum();
             if e.frames.is_empty()
                 || e.frames.len() > MAX_FRAGMENTS
-                || e.frames.iter().any(|f| f.len() > MAX_ENVELOPE_LEN)
+                || e.frames.iter().any(|f| {
+                    f.is_empty() || f.len() > MAX_ENVELOPE_LEN || decode_envelope(f).is_err()
+                })
             {
                 continue;
             }
@@ -543,6 +579,7 @@ impl Node {
             sent_ids: &self.sent_ids,
             sent_dests: &self.sent_dests,
             send_times: &self.send_times,
+            replay_version: 2,
         };
         let bytes = serde_json::to_vec(&view)?;
         write_atomic(&self.dir.join("state.json"), &bytes)
@@ -556,7 +593,7 @@ impl Node {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(R, bool), NodeError>,
     ) -> Result<R, NodeError> {
-        self.with_transaction_timeout(0, f)
+        self.with_transaction_timeout(DEFAULT_LOCK_TIMEOUT_MS, f)
     }
 
     fn with_transaction_timeout<R>(
@@ -580,13 +617,19 @@ impl Node {
                 serde_json::from_slice(&raw_before)?
             };
             self.apply_persisted(loaded);
+            let saved_seq_cursor = (self.seq_next, self.seq_remaining);
             let restore_prev = |node: &mut Self| {
                 let prev: PersistedState = if raw_before.is_empty() {
-                    PersistedState::default()
+                    PersistedState {
+                        replay_version: 2,
+                        ..PersistedState::default()
+                    }
                 } else {
                     serde_json::from_slice(&raw_before).map_err(NodeError::Json)?
                 };
                 node.apply_persisted(prev);
+                node.seq_next = saved_seq_cursor.0;
+                node.seq_remaining = saved_seq_cursor.1;
                 Ok::<(), NodeError>(())
             };
             match f(self) {
@@ -903,7 +946,7 @@ impl Node {
                 return Err(NodeError::FrameBudgetTooSmall(mtu));
             }
             let (seq, reserved_new_block) = node.alloc_seq_local();
-            let payload = build_ack_payload(acked_msg_id, 0);
+            let payload = build_ack_payload(acked_msg_id, 0)?;
             let msg = build_message(
                 MessageType::Ack,
                 payload,
@@ -928,7 +971,7 @@ impl Node {
     /// Best-effort release of outbox claim tokens owned by this handle (used by Drop
     /// and graceful listener shutdown on SIGINT so restarts never wait out leases).
     pub fn release_owned_claims(&mut self) -> Result<(), NodeError> {
-        self.release_owned_claims_with_timeout(5_000)
+        self.release_owned_claims_with_timeout(DEFAULT_LOCK_TIMEOUT_MS)
     }
 
     fn release_owned_claims_with_timeout(&mut self, lock_timeout_ms: u64) -> Result<(), NodeError> {
@@ -1044,7 +1087,13 @@ impl Node {
         let mut results: std::collections::HashMap<u64, (usize, Option<String>)> =
             std::collections::HashMap::with_capacity(batch.len());
         let mut consecutive_failures = 0usize;
-        for (_id_hex, token, frames) in &batch {
+        let batch_started = std::time::Instant::now();
+        for (idx, (_id_hex, token, frames)) in batch.iter().enumerate() {
+            // At most ~1.5s serial write deadline per entry, and stop starting new entries once
+            // the batch has run >=500ms so jammed links never stall listen retries for seconds.
+            if idx > 0 && batch_started.elapsed() >= std::time::Duration::from_millis(500) {
+                break;
+            }
             let (sent, err) = send_frames(transport, frames).await;
             if sent == 0 && err.is_some() {
                 consecutive_failures += 1;
@@ -1244,7 +1293,7 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         if !self.owned_claims.is_empty() {
-            let _ = self.release_owned_claims_with_timeout(200);
+            let _ = self.release_owned_claims_with_timeout(DEFAULT_LOCK_TIMEOUT_MS);
         }
     }
 }
@@ -1273,8 +1322,10 @@ fn build_frames_for_budget(
     let mut out = Vec::with_capacity(fragments.len());
     for f in fragments {
         let mut fh: MessageHeader = msg.header.clone();
-        fh.flags |= FLAG_FRAGMENT;
-        fh.msg_id[0] ^= 0xFF;
+        fh.flags = (msg.header.flags & !FLAG_ACK_REQUESTED) | FLAG_FRAGMENT;
+        let group_prefix =
+            telegnosis_protocol::fragment_group_prefix(&msg.header.msg_id, &msg.header.session_id);
+        fh.msg_id[..14].copy_from_slice(&group_prefix);
         fh.msg_id[14..16].copy_from_slice(&f.index.to_le_bytes());
         fh.payload_len = (4 + f.chunk.len()) as u32;
         let header_bytes = fh.encode_header_bytes();
@@ -1361,7 +1412,7 @@ fn open_and_lock_exclusive(dir: &Path, timeout_ms: u64) -> std::io::Result<File>
                     ));
                 }
                 // Small jittered sleep desynchronizes concurrent try_lock waiters.
-                let jitter_ms = 2 + (TMP_COUNTER.fetch_add(1, Ordering::Relaxed) % 8);
+                let jitter_ms = 1 + (TMP_COUNTER.fetch_add(1, Ordering::Relaxed) % 4);
                 std::thread::sleep(std::time::Duration::from_millis(jitter_ms));
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
@@ -1395,7 +1446,10 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, NodeError> {
 fn read_state_file(dir: &Path) -> Result<PersistedState, NodeError> {
     let path = dir.join("state.json");
     if !path.exists() {
-        return Ok(PersistedState::default());
+        return Ok(PersistedState {
+            replay_version: 2,
+            ..PersistedState::default()
+        });
     }
     let bytes = read_bounded(&path, MAX_STATE_FILE_BYTES)?;
     if bytes.is_empty() {
@@ -1547,38 +1601,103 @@ fn serialize_frames<S: serde::Serializer>(frames: &[Vec<u8>], s: S) -> Result<S:
 }
 
 fn deserialize_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum FrameRepr {
-        Hex(String),
-        Raw(Vec<u8>),
+    struct FrameElem(Vec<u8>);
+    impl<'de> Deserialize<'de> for FrameElem {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            struct FV;
+            impl<'de> serde::de::Visitor<'de> for FV {
+                type Value = FrameElem;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("hex string or array of bytes for a frame")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    hex::decode(v).map(FrameElem).map_err(E::custom)
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut bytes = Vec::new();
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        bytes.push(b);
+                    }
+                    Ok(FrameElem(bytes))
+                }
+            }
+            d.deserialize_any(FV)
+        }
     }
-    let v: Vec<FrameRepr> = Deserialize::deserialize(d)?;
-    v.into_iter()
-        .map(|f| match f {
-            FrameRepr::Hex(s) => hex::decode(s).map_err(serde::de::Error::custom),
-            FrameRepr::Raw(b) => Ok(b),
-        })
-        .collect()
+
+    struct FramesV;
+    impl<'de> serde::de::Visitor<'de> for FramesV {
+        type Value = Vec<Vec<u8>>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("sequence of frames")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(fe) = seq.next_element::<FrameElem>()? {
+                out.push(fe.0);
+            }
+            Ok(out)
+        }
+    }
+
+    d.deserialize_seq(FramesV)
 }
 
 fn deserialize_seen_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum SeenRepr {
-        Hex(String),
-        Pair(String, u64),
-    }
-    let v: Vec<SeenRepr> = Deserialize::deserialize(d)?;
-    Ok(v.into_iter()
-        .map(|s| match s {
-            SeenRepr::Hex(h) => h,
-            SeenRepr::Pair(h, ts) => {
-                let _ = ts;
-                h
+    struct SeenElem(String);
+    impl<'de> Deserialize<'de> for SeenElem {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            struct SV;
+            impl<'de> serde::de::Visitor<'de> for SV {
+                type Value = SeenElem;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("hex string or [hex, timestamp] pair")
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(SeenElem(v.to_string()))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let h: String = seq
+                        .next_element::<String>()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                    if let Some(ts) = seq.next_element::<u64>()? {
+                        let _ = ts;
+                    }
+                    Ok(SeenElem(h))
+                }
             }
-        })
-        .collect())
+            d.deserialize_any(SV)
+        }
+    }
+
+    struct SeenListV;
+    impl<'de> serde::de::Visitor<'de> for SeenListV {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("sequence of seen replay keys")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(se) = seq.next_element::<SeenElem>()? {
+                out.push(se.0);
+            }
+            Ok(out)
+        }
+    }
+
+    d.deserialize_seq(SeenListV)
 }
 
 const _: () = {

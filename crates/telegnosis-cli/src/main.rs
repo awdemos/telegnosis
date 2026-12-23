@@ -321,6 +321,7 @@ struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 enum Commands {
     Init,
+    Pubkey,
     KeysGenerate,
     ConfigValidate {
         path: Option<String>,
@@ -510,6 +511,14 @@ fn cmd_init(cli: &Cli) -> Result<()> {
     tprintln!("  fingerprint: {}", node.fingerprint_hex());
     tprintln!();
     tprintln!("Next: run `telegnosis peers list` to see known peers, `telegnosis listen --transport loopback` to watch.");
+    Ok(())
+}
+
+fn cmd_pubkey(cli: &Cli) -> Result<()> {
+    let cfg = Config::load(cli.config.as_deref()).unwrap_or_else(|_| default_config());
+    let node = load_node(&cfg, cli.dir.as_deref())?;
+    tprintln!("public key:  {}", hex::encode(node.identity().public));
+    tprintln!("fingerprint: {}", node.fingerprint_hex());
     Ok(())
 }
 
@@ -838,7 +847,10 @@ async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
     let result = node.send_text(&mut t, &dest_ref, &text).await?;
-    tprintln!("transport: {}", render_transport_name(transport_name));
+    tprintln!(
+        "transport: {}",
+        render_transport_label(&cfg, transport_name)
+    );
     tprintln!("msg_id:    {}", result.msg_id_hex);
     tprintln!("session:   {}", result.session_id_hex);
     tprintln!("copies:    {}", result.sent_copies);
@@ -873,7 +885,10 @@ async fn cmd_send_seed(
     let result = node
         .send_seed(&mut t, &dest_ref, &seed, kind, count_u32)
         .await?;
-    tprintln!("transport: {}", render_transport_name(transport_name));
+    tprintln!(
+        "transport: {}",
+        render_transport_label(&cfg, transport_name)
+    );
     tprintln!("seed:      {}", seed.to_compact_string());
     tprintln!("msg_id:    {}", result.msg_id_hex);
     tprintln!("session:   {}", result.session_id_hex);
@@ -912,7 +927,7 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
 
     tprintln!(
         "listening on '{}' (ctrl-c to quit)",
-        render_transport_name(transport_name)
+        render_transport_label(&cfg, transport_name)
     );
     tprintln!(
         "state dir: {}",
@@ -1506,7 +1521,7 @@ async fn cmd_simulate_demo() -> Result<()> {
     }
 
     // B → A: acknowledge (respond with an ACK)
-    let ack_payload = build_ack_payload(header.msg_id, 0);
+    let ack_payload = build_ack_payload(header.msg_id, 0)?;
     let ack_wire = telegnosis_protocol::build_message(
         MessageType::Ack,
         ack_payload,
@@ -1586,13 +1601,18 @@ async fn cmd_simulate_demo() -> Result<()> {
     }
 }
 
-fn render_transport_name(name: &str) -> &'static str {
-    match name {
+fn render_transport_label(cfg: &Config, key: &str) -> &'static str {
+    let kind = cfg
+        .transports
+        .get(key)
+        .map(|t| t.kind.as_str())
+        .unwrap_or("unknown");
+    match kind {
         "loopback" => "loopback (in-process)",
         "lossy" => "lossy (simulated)",
         "udp" => "udp (network)",
         "serial" => "serial (hardware)",
-        _ => "unknown",
+        _ => "unknown transport kind",
     }
 }
 
@@ -1607,6 +1627,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Commands::Init => cmd_init(&cli),
+        Commands::Pubkey => cmd_pubkey(&cli),
         Commands::KeysGenerate => cmd_keys_generate(&cli),
         Commands::ConfigValidate { path } => {
             let mut cli_for = cli.clone();

@@ -322,7 +322,8 @@ async fn outbox_retries_persist_and_expire() {
             .try_into()
             .unwrap(),
         0,
-    );
+    )
+    .unwrap();
     let ack_wire = telegnosis_protocol::build_message(
         telegnosis_protocol::MessageType::Ack,
         ack_payload,
@@ -362,7 +363,7 @@ fn ack_for_unknown_message_is_rejected() {
     let tmp = tempfile::tempdir().expect("tmp");
     let mut node = Node::create(tmp.path()).expect("node");
     let other = Node::create(tempfile::tempdir().expect("o").path()).expect("other");
-    let ack = telegnosis_protocol::build_ack_payload([9u8; 16], 0);
+    let ack = telegnosis_protocol::build_ack_payload([9u8; 16], 0).unwrap();
     let msg = build_message(
         MessageType::Ack,
         ack,

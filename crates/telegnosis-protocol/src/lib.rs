@@ -12,7 +12,8 @@ pub mod payload;
 
 pub use codec::{crc32, decode_envelope, encode_envelope, Envelope};
 pub use crypto::{
-    decrypt_payload, encrypt_payload, fingerprint8, scoped_msg_key, sign_identity, verify, Identity,
+    decrypt_payload, encrypt_payload, fingerprint8, fragment_group_prefix, scoped_msg_key,
+    sign_identity, verify, Identity,
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use fragment::{
@@ -53,7 +54,11 @@ fn random_session_id() -> [u8; 8] {
     id
 }
 
-/// Replay protection: bounded set of seen message IDs with deterministic
+/// Generic 16-byte key replay set with deterministic insertion-order eviction.
+/// `validate_received` inserts `scoped_msg_key(sender, msg_id)` keys; callers checking or
+/// inserting keys manually that interoperate with `validate_received` must also use
+/// `scoped_msg_key` (never mix raw msg_ids and scoped keys in one guard).
+/// Deterministic insertion-order eviction (never wall-clock timestamps).
 /// insertion-order eviction (never ordered by wall-clock timestamps).
 #[derive(Clone)]
 pub struct ReplayGuard {
@@ -139,7 +144,10 @@ impl SignedMessage {
     }
 }
 
-/// Build and sign a message. `flags` (e.g. FLAG_ACK_REQUESTED), `ttl_ms` expiry,
+/// Build and sign a raw message (signs header||payload without running payload-schema or
+/// flag validation; only `payload.len() <= MAX_PAYLOAD_LEN` is enforced). Pair with
+/// `validate_received` to check schema/expiry/flags on receive.
+/// `flags` (e.g. FLAG_ACK_REQUESTED), `ttl_ms` expiry,
 /// `seq` per-sender monotonic counter, `now` creation time in ms.
 #[allow(clippy::too_many_arguments)]
 /// Kept signature explicit for auditability; message metadata is coarse

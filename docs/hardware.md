@@ -47,7 +47,7 @@ A satellite data terminal usually speaks UDP over the IP network. Telegnosis Lin
 
 ## UDP transport
 
-UDP is registered as a peer-to-peer link for network-attached terminals. MTU is configured (512 by default) and frames larger than the local UDP send buffer are rejected before sending. Real network-attached terminals (e.g. satellite dishes) are expected to have their own framing and retransmission; Telegnosis Link's UDP adapter only moves frames.
+UDP is registered as a peer-to-peer link for network-attached terminals. MTU is configured (256 by default in CLI configs; examples set 512 explicitly) and frames larger than the local UDP send buffer are rejected before sending. Real network-attached terminals (e.g. satellite dishes) are expected to have their own framing and retransmission; Telegnosis Link's UDP adapter only moves frames.
 
 ## Loopback / lossy simulators (development)
 

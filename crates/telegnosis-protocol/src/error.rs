@@ -16,7 +16,7 @@ pub enum ProtocolError {
     EnvelopeTooLarge(usize, usize),
     #[error("truncated envelope: need {need} bytes, have {have}")]
     Truncated { need: usize, have: usize },
-    #[error("CRC32C mismatch")]
+    #[error("CRC-32 mismatch")]
     BadCrc,
     #[error("bad signature")]
     BadSignature,

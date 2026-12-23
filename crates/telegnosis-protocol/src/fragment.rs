@@ -85,7 +85,7 @@ pub fn serialize_fragment(index: u16, total: u16, chunk: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Bounded reassembly state machine keyed by msg_id.
+/// Bounded reassembly state machine keyed by (owner, group_id).
 pub struct Reassembler {
     in_progress: HashMap<([u8; 8], [u8; 16]), ReassemblyState>,
     max_entries: usize,
@@ -135,6 +135,10 @@ impl Reassembler {
         Some(state)
     }
 
+    /// Add a fragment under `(owner = group_id[..8], group_id = msg_id)`. Callers with an
+    /// outer fragment header `msg_id` (index in bytes 14..16) should pass bytes 14..16 zeroed
+    /// via `add_fragment_for_owner(group_id_with_zero_index, owner_fingerprint, ...)` or
+    /// pre-zero `msg_id[14..16]` before calling `add_fragment`.
     pub fn add_fragment(
         &mut self,
         msg_id: [u8; 16],

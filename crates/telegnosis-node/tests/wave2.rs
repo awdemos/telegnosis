@@ -61,7 +61,7 @@ impl Transport for MemoryLink {
 fn make_ack(signer: &Identity, dest: Option<[u8; 32]>, acked: [u8; 16], status: u8) -> Vec<u8> {
     build_message(
         MessageType::Ack,
-        build_ack_payload(acked, status),
+        build_ack_payload(acked, status).unwrap(),
         signer,
         dest,
         0,
@@ -134,7 +134,24 @@ async fn concurrent_phase3_cannot_exceed_256_outbox_cap() {
     let fixture: Vec<telegnosis_node::OutboxEntry> = (0..255)
         .map(|i| telegnosis_node::OutboxEntry {
             msg_id_hex: format!("{i:032x}"),
-            frames: vec![vec![0u8; 32]],
+            frames: vec![{
+                static FX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+                FX.get_or_init(|| {
+                    build_message(
+                        MessageType::Text,
+                        b"fx".to_vec(),
+                        &Identity::generate(),
+                        None,
+                        0,
+                        3_600_000,
+                        1,
+                        now_ms(),
+                    )
+                    .unwrap()
+                    .to_wire_bytes()
+                })
+                .clone()
+            }],
             attempts: 1,
             next_retry_ms: now_ms() + 60_000_000,
             last_error: None,

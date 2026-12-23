@@ -45,8 +45,11 @@ To send across a link with frame budget `B = min(transport MTU, max_frame_size)`
 - a message needing more than 64 fragments (`MAX_FRAGMENTS`) or exceeding the
   8192-byte reassembly cap (`MAX_REASSEMBLY_BUFFER`) is rejected.
 
-Example: with `B = 256`, each fragment carries at most 66 bytes of original
-envelope. A 216-byte seed envelope splits into 4 fragment frames.
+Example: a 216-byte seed envelope already fits inside `B = 256` (`216 <= 256`), so it is
+sent as ONE unfragmented frame (valid CLI configs have `B >= 256`). Fragmentation only
+applies when the envelope exceeds `B`: for a 600-byte envelope at `B = 256`, each fragment
+carries at most 66 bytes (`256 - 190`) of original envelope, giving `ceil(600 / 66) = 10`
+fragment frames.
 
 ## Delay, expiry, retries, and rate limits
 
