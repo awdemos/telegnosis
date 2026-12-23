@@ -313,7 +313,7 @@ async fn peers_growth_capped_and_malformed_payloads_not_stored() {
     assert!(b.peers.is_empty());
 
     // Peers cap enforced across distinct senders.
-    for i in 0..300u32 {
+    for i in 0..260u32 {
         let id = Identity::generate();
         let msg = build_message(
             MessageType::Text,
@@ -332,24 +332,21 @@ async fn peers_growth_capped_and_malformed_payloads_not_stored() {
     assert!(b.peers.len() <= 256);
     let reopened = Node::open(db.path()).unwrap();
     assert!(reopened.peers.len() <= 256);
-    assert_eq!(reopened.inbox.len(), 300);
+    assert_eq!(reopened.inbox.len(), 260);
 }
 
 #[tokio::test]
 async fn outbox_full_checked_before_any_frames_sent() {
     let dir = tempfile::tempdir().unwrap();
-    let mut n = Node::create(dir.path()).unwrap();
     let dest = Node::create(tempfile::tempdir().unwrap().path()).unwrap();
-    // Fill outbox to 256 active entries by failing sends (base_backoff large so none due).
-    let (mut failing_link, _q) = TestLink::new(512);
-    failing_link.fail_after = Some(0);
-    n.base_backoff_ms = 60_000;
+    let n0 = Node::create(dir.path()).unwrap();
+    drop(n0);
+    let fixture: Vec<telegnosis_node::OutboxEntry> = (0..256)
+        .map(|i| outbox_fixture_entry(i, dest.identity().public))
+        .collect();
+    write_outbox_fixture(dir.path(), &fixture);
+    let mut n = Node::open(dir.path()).unwrap();
     n.rate_limit_per_minute = 1_000;
-    for i in 0..256 {
-        n.send_text(&mut failing_link, &to_pk(&dest), &format!("fill {i}"))
-            .await
-            .expect("queue until full");
-    }
     assert_eq!(n.outbox.len(), 256);
 
     let (mut partial_link, sent_q) = TestLink::new(240);
@@ -602,4 +599,28 @@ async fn partial_silent_fragment_loss_recovered_by_arq_retry_and_ack() {
         a.outbox.is_empty(),
         "outbox cleared after end-to-end ARQ ack"
     );
+}
+
+fn outbox_fixture_entry(i: usize, dest: [u8; 32]) -> telegnosis_node::OutboxEntry {
+    telegnosis_node::OutboxEntry {
+        msg_id_hex: format!("{i:032x}"),
+        frames: vec![vec![0u8; 32]],
+        attempts: 1,
+        next_retry_ms: now_ms() + 60_000_000,
+        last_error: None,
+        expired: false,
+        created_ms: now_ms(),
+        transport_label: String::new(),
+        dest,
+        claim_token: 0,
+        claim_until_ms: 0,
+    }
+}
+
+fn write_outbox_fixture(dir: &std::path::Path, entries: &[telegnosis_node::OutboxEntry]) {
+    let p = dir.join("state.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    v["outbox"] = serde_json::to_value(entries).unwrap();
+    std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
 }

@@ -37,7 +37,7 @@ ISR, not a strategic warning system, and not an agent-to-agent trust boundary.
 
 ## Secret handling
 
-- `identity.secret`: written mode 0600, never logged, never transmitted, never passed to the AI.
+- `identity.secret`: written mode 0600 and installed atomically without clobbering an existing key; `state.json` is written mode 0600 and contains plaintext message copies (inbox and outbox). Private keys are never logged, never transmitted, never passed to the AI.
 - `identity.public`: intended to be shared publicly.
 - The AI adapter never holds any secret. Autonomous AI-originated transmission is disabled by default.
 - Lost secret = unrecoverable identity. The system does not provide a recovery mechanism.
@@ -47,7 +47,7 @@ ISR, not a strategic warning system, and not an agent-to-agent trust boundary.
 
 - Default: send disabled.
 - Configured rate limits and max_frame_size are passed by the CLI to the node and enforced before sending (rate-limit timestamps are persisted across restarts).
-- The node's outbox is bounded (256 entries) and persisted.
+- The node's outbox is bounded (256 active entries and 8 MiB total frame bytes) and persisted (slots reserved atomically under lock before sending). `state.json` and `identity.secret` are written mode 0600 and created state dirs mode 0700; state/key reads are bounded and reject non-regular files; loaded vectors are normalized to caps.
 - duty_cycle_pct is recorded but not enforced by the protocol layer — see docs/operator-guide.md.
 
 ## Reporting issues

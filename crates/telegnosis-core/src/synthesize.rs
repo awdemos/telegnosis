@@ -1,6 +1,6 @@
 //! Deterministic hidden-weight synthesis from a seed + sampler.
 //!
-//! Semantics (documented in docs/architecture.md):
+//! Semantics (documented in docs/protocol.md section 2):
 //! - c = (cx, cy) from the seed is the dynamics parameter.
 //! - Each sample point z = (x, y) is used as the initial value w_0.
 //! - Recurrence: w_{n+1} = w_n^2 + c, iterated for up to MAX_ITERATIONS times.
@@ -60,7 +60,7 @@ pub fn synthesize_weights(seed: &Seed, sampler: &impl Sampler) -> WeightStats {
     }
 }
 
-/// Non-cryptographic FNV-1a 64-bit digest over the quantized bytes + seed + sampler.
+/// Non-cryptographic FNV-1a 64-bit digest over `seed_bytes (24) || sampler_discriminant (0..=3) || quantized`.
 /// Used for test vectors and cross-node consistency checks. NOT a security primitive.
 pub fn fnv1a_64(quantized: &[u8], seed: &Seed, sampler: SamplerKind) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;

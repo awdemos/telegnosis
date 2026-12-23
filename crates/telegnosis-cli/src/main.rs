@@ -804,7 +804,18 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
         node_dir_from_config(&cfg, cli.dir.as_deref()).display()
     );
     let mut err_backoff_ms: u64 = 50;
+    let mut last_retry = tokio::time::Instant::now();
     loop {
+        // Check retry timer on every loop pass so inbound floods cannot starve outbox retries.
+        if cfg.transmission.allow_send
+            && last_retry.elapsed() >= std::time::Duration::from_millis(500)
+        {
+            if let Err(e) = node.retry_outbox(&mut t).await {
+                println!("(outbox retry error: {e})");
+            }
+            last_retry = tokio::time::Instant::now();
+        }
+
         let recv_res = if cfg.transmission.allow_send {
             tokio::time::timeout(std::time::Duration::from_secs(1), t.recv())
                 .await
@@ -813,9 +824,6 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
             Some(t.recv().await)
         };
         let Some(recv_res) = recv_res else {
-            if let Err(e) = node.retry_outbox(&mut t).await {
-                println!("(outbox retry error: {e})");
-            }
             continue;
         };
         let frame = match recv_res {
@@ -827,8 +835,15 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
                 println!("(link closed)");
                 break;
             }
+            Err(telegnosis_transport::TransportError::Closed) => {
+                println!("(link closed)");
+                break;
+            }
             Err(e) => {
                 println!("(recv error: {e})");
+                if once {
+                    return Err(anyhow::anyhow!("receive failed: {e}"));
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(err_backoff_ms)).await;
                 err_backoff_ms = (err_backoff_ms * 2).min(5_000);
                 continue;
@@ -921,15 +936,34 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_message(bytes: &[u8]) -> Result<()> {
-    // Inbox messages were verified at ingest; allow viewing them after expiry too.
-    let (header, payload) = match validate_received(bytes, now_ms(), None) {
-        Ok(v) => v,
-        Err(_) => {
+/// Decode a stored envelope allowing expiry to have passed since ingest, but
+/// ALWAYS verifying Ed25519 signature, CRC, framing, and payload schema. Never
+/// treats tampered or bad-signature data as a valid stored message.
+fn decode_stored_envelope(bytes: &[u8]) -> Result<(telegnosis_protocol::MessageHeader, Vec<u8>)> {
+    match validate_received(bytes, now_ms(), None) {
+        Ok(v) => Ok(v),
+        Err(telegnosis_protocol::ProtocolError::Expired) => {
             let env = telegnosis_protocol::decode_envelope(bytes)?;
-            (env.header, env.payload)
+            if env.header.expires_ms == 0 {
+                bail!("stored envelope has zero expiry");
+            }
+            if !telegnosis_protocol::verify(
+                &bytes[..telegnosis_protocol::HEADER_LEN],
+                &env.payload,
+                &env.signature,
+                &env.header.sender,
+            ) {
+                bail!("stored envelope failed signature verification");
+            }
+            telegnosis_protocol::validate_payload_schema(env.header.msg_type, &env.payload)?;
+            Ok((env.header, env.payload))
         }
-    };
+        Err(e) => Err(anyhow::anyhow!("invalid stored envelope: {e}")),
+    }
+}
+
+fn print_message(bytes: &[u8]) -> Result<()> {
+    let (header, payload) = decode_stored_envelope(bytes)?;
     println!("---");
     println!("type:    {}", header.msg_type);
     println!("sender:  {}", hex::encode(fingerprint8(&header.sender)));
@@ -1010,25 +1044,18 @@ fn cmd_messages_list(cli: &Cli) -> Result<()> {
     }
     println!("{:<18}  {:<28}  {:<18}", "msg_id", "type", "received");
     for e in &node.inbox {
-        let bytes = match hex::decode(&e.envelope_hex) {
-            Ok(b) => b,
+        let (type_str, msg_id) = match hex::decode(&e.envelope_hex) {
+            Ok(b) => match decode_stored_envelope(&b) {
+                Ok((h, _)) => (h.msg_type.to_string(), hex::encode(h.msg_id)),
+                Err(_) => {
+                    println!("(skipping invalid inbox entry)");
+                    continue;
+                }
+            },
             Err(_) => {
                 println!("(skipping undecodable inbox entry)");
                 continue;
             }
-        };
-        let (type_str, msg_id) = match validate_received(&bytes, now_ms(), None) {
-            Ok((h, _)) => (h.msg_type.to_string(), hex::encode(h.msg_id)),
-            Err(_) => match telegnosis_protocol::decode_envelope(&bytes) {
-                Ok(env) => (
-                    env.header.msg_type.to_string(),
-                    hex::encode(env.header.msg_id),
-                ),
-                Err(_) => {
-                    println!("(skipping undecodable inbox entry)");
-                    continue;
-                }
-            },
         };
         println!(
             "{:<18}  {:<28}  {:<18}",
@@ -1045,10 +1072,11 @@ fn cmd_messages_show(cli: &Cli, id: &str) -> Result<()> {
     let node = load_node(&cfg, cli.dir.as_deref())?;
     let target = id.to_lowercase();
     for e in &node.inbox {
-        let bytes = hex::decode(&e.envelope_hex)?;
-        let h = match validate_received(&bytes, now_ms(), None) {
-            Ok((h, _)) => h,
-            Err(_) => telegnosis_protocol::decode_envelope(&bytes)?.header,
+        let Ok(bytes) = hex::decode(&e.envelope_hex) else {
+            continue;
+        };
+        let Ok((h, _)) = decode_stored_envelope(&bytes) else {
+            continue;
         };
         if hex::encode(h.msg_id) == target {
             print_message(&bytes)?;

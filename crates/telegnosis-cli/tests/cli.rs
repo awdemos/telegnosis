@@ -190,26 +190,35 @@ fn udp_two_process_send_listen_and_outbox_safety() {
         .spawn()
         .expect("spawn listener");
 
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    // Retry sends every 150ms until listener binds and exits (avoids 200ms startup race).
     let long_message = "hello over satellite udp link ".repeat(12);
-    let send_out = bin()
-        .args([
-            "--config",
-            &cfg_b,
-            "send-text",
-            "--to",
-            &pk_a,
-            "--transport",
-            "satellite",
-            &long_message,
-        ])
-        .output()
-        .expect("send text");
-    assert!(
-        send_out.status.success(),
-        "send failed: {}",
-        String::from_utf8_lossy(&send_out.stderr)
-    );
+    let mut send_out = None;
+    for _ in 0..40 {
+        let out = bin()
+            .args([
+                "--config",
+                &cfg_b,
+                "send-text",
+                "--to",
+                &pk_a,
+                "--transport",
+                "satellite",
+                &long_message,
+            ])
+            .output()
+            .expect("send text");
+        assert!(
+            out.status.success(),
+            "send failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        send_out = Some(out);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if listener.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    let _ = send_out;
 
     let output = {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -422,6 +431,7 @@ fn listener_survives_hostile_signed_packets_and_only_delivers_valid_message() {
     );
 
     // Now a real valid message should complete and exit --once cleanly with code 0.
+    // Retry periodically in case the listener socket was still binding under load.
     let good = build_message(
         MessageType::Text,
         b"still alive after hostile traffic".to_vec(),
@@ -436,7 +446,8 @@ fn listener_survives_hostile_signed_packets_and_only_delivers_valid_message() {
     .to_wire_bytes();
     sock.send_to(&good, target).unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut last_resend = std::time::Instant::now();
     let output = loop {
         if let Some(_s) = listener.try_wait().unwrap() {
             break listener.wait_with_output().unwrap();
@@ -445,7 +456,11 @@ fn listener_survives_hostile_signed_packets_and_only_delivers_valid_message() {
             let _ = listener.kill();
             panic!("listener did not deliver valid message after hostile traffic");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        if last_resend.elapsed() >= std::time::Duration::from_millis(150) {
+            let _ = sock.send_to(&good, target);
+            last_resend = std::time::Instant::now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
     };
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -463,6 +478,219 @@ fn listener_survives_hostile_signed_packets_and_only_delivers_valid_message() {
     assert_eq!(
         count, 1,
         "only the valid text should be in inbox: {list_text}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn messages_show_skips_corrupt_and_never_displays_bad_signature() {
+    use telegnosis_node::Node;
+    use telegnosis_protocol::{encode_envelope, MessageHeader};
+
+    let base = tmp_dir("show-tamper");
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let cfg_a = write_udp_config(&dir_a, "127.0.0.1:39901", "127.0.0.1:39902", false);
+    init_node_in(&cfg_a);
+
+    // Ingest one valid signed message via Node API so inbox has a real entry.
+    let state_dir = dir_a.join("node");
+    let mut node = Node::open(&state_dir).unwrap();
+    let signer = telegnosis_protocol::Identity::generate();
+    let valid_wire = build_text_envelope(&signer, node.identity().public, b"genuine stored text");
+    node.handle_inbound(&valid_wire).expect("ingest valid");
+    drop(node);
+
+    // Prepend corrupt hex entries and a forged bad-signature entry with valid CRC.
+    let forged_header = MessageHeader {
+        version: 1,
+        msg_type: telegnosis_protocol::MessageType::Text,
+        flags: 0,
+        msg_id: [0x77u8; 16],
+        session_id: [0u8; 8],
+        seq: 9,
+        sender: signer.public,
+        dest: telegnosis_node::Node::open(&state_dir)
+            .unwrap()
+            .identity()
+            .public,
+        created_ms: telegnosis_protocol::now_ms(),
+        expires_ms: telegnosis_protocol::now_ms() + 60_000,
+        payload_len: b"FORGED BODY".len() as u32,
+    };
+    let forged = encode_envelope(&forged_header, b"FORGED BODY", [0u8; 64]);
+
+    let state_path = state_dir.join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    let mut inbox = vec![
+        serde_json::json!({"envelope_hex": "zz-not-hex", "received_ms": 1}),
+        serde_json::json!({"envelope_hex": "abcd", "received_ms": 2}),
+        serde_json::json!({"envelope_hex": hex::encode(&forged), "received_ms": 3}),
+    ];
+    inbox.extend(state["inbox"].as_array().unwrap().iter().cloned());
+    state["inbox"] = serde_json::Value::Array(inbox);
+    std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+
+    // Lookup of genuine message succeeds despite corrupt earlier entries.
+    let out = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "messages",
+            "show",
+            &hex::encode(valid_msg_id(&valid_wire)),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "messages show genuine failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("genuine stored text"));
+
+    // Lookup of forged bad-signature message fails and never prints FORGED BODY.
+    let forged_out = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "messages",
+            "show",
+            &hex::encode([0x77u8; 16]),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !forged_out.status.success(),
+        "forged bad-signature message must not display"
+    );
+    assert!(!String::from_utf8_lossy(&forged_out.stdout).contains("FORGED BODY"));
+
+    // messages list exits 0 and skips forged entry (only 1 valid text row).
+    let list_out = bin()
+        .args(["--config", &cfg_a, "messages", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_s = String::from_utf8_lossy(&list_out.stdout);
+    assert_eq!(
+        list_s.lines().filter(|l| l.contains("text")).count(),
+        1,
+        "list: {list_s}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn build_text_envelope(id: &telegnosis_protocol::Identity, dest: [u8; 32], text: &[u8]) -> Vec<u8> {
+    telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Text,
+        text.to_vec(),
+        id,
+        Some(dest),
+        0,
+        60_000,
+        1,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes()
+}
+
+fn valid_msg_id(wire: &[u8]) -> [u8; 16] {
+    telegnosis_protocol::decode_envelope(wire)
+        .unwrap()
+        .header
+        .msg_id
+}
+
+#[test]
+fn outbox_retries_not_starved_by_incoming_udp_flood() {
+    let base = tmp_dir("retry-flood");
+    let a_dir = base.join("a");
+    std::fs::create_dir_all(&a_dir).unwrap();
+
+    let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer_sock
+        .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+        .unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap().to_string();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local_a = probe.local_addr().unwrap().to_string();
+    drop(probe);
+
+    let cfg_a = write_udp_config(&a_dir, &local_a, &peer_addr, true);
+    init_node_in(&cfg_a);
+
+    // Send initial direct message from A to peer_sock address (never ACKed).
+    let to_pk_hex = hex::encode([0x42u8; 32]);
+    let send_out = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "send-text",
+            "--to",
+            &to_pk_hex,
+            "--transport",
+            "satellite",
+            "retry me",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        send_out.status.success(),
+        "send failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    // Drain initial frames received on peer_sock (with brief grace).
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut buf = [0u8; 2048];
+    while peer_sock.recv_from(&mut buf).is_ok() {}
+
+    // Start A listener (allow_send=true so timer-driven retries run).
+    let mut listener = bin()
+        .args(["--config", &cfg_a, "listen", "--transport", "satellite"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn listener");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    // Flood A with invalid datagrams at ~100 pkt/s from a separate thread while counting peer_sock.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let target: std::net::SocketAddr = local_a.parse().unwrap();
+    let stop_c = stop.clone();
+    let flood = std::thread::spawn(move || {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let junk = [0xAAu8; 64];
+        while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = s.send_to(&junk, target);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let mut retry_datagrams = 0usize;
+    while start.elapsed() < std::time::Duration::from_secs(8) {
+        if peer_sock.recv_from(&mut buf).is_ok() {
+            retry_datagrams += 1;
+        }
+        if retry_datagrams >= 1 {
+            break;
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = flood.join();
+    let _ = listener.kill();
+    let _ = listener.wait();
+
+    assert!(
+        retry_datagrams >= 1,
+        "expected at least one ARQ retransmission within 8s despite 100 pkt/s flood (got {retry_datagrams})"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

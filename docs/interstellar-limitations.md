@@ -54,12 +54,15 @@ envelope. A 216-byte seed envelope splits into 4 fragment frames.
   interstellar distances they are years. No round-trip handshake is required to
   validate a message, because Ed25519 signatures are verified statelessly.
 - Sent messages carry `expires_ms` (default TTL on `Node` is 24 hours). A message
-  arriving after `expires_ms` is rejected, so interstellar operators must raise
-  `ttl_ms` deliberately if multi-year propagation is intended.
-- Outbox retries use exponential backoff (`base_backoff_ms * 2^min(attempts, 8)`,
-  default base 1000 ms, default 4 attempts) and stop retrying once marked
-  `expired`. Retries run on subsequent sends, so a silent link with no further
-  sends does not drain its outbox on a timer.
+  arriving after `expires_ms` (or at `expires_ms == now`, or with `expires_ms == 0`)
+  is rejected. Nodes also bound inbound remaining validity to `max_accepted_ttl_ms`
+  (default 24 hours) so the replay cache covers admitted lifetimes; operators planning
+  multi-year propagation must raise BOTH `ttl_ms` and receiving nodes'
+  `max_accepted_ttl_ms` deliberately (and size replay windows accordingly).
+- ARQ retransmission uses exponential backoff (`base_backoff_ms * 2^min(attempts, 8)`,
+  default base 1000 ms, 4 total attempts by default) for direct messages until a valid
+  recipient ACK arrives or the entry is marked `expired`. Retries run on subsequent
+  sends and on a timer during `listen` when `allow_send = true`.
 - The sliding 60-second send rate limit (default 10 per minute from config)
   limits local transmission attempts, not remote delivery.
 - `duty_cycle_pct` in config is recorded for operator reference and is not

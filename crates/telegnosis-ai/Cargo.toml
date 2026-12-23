@@ -9,3 +9,6 @@ description = "Local AI adapter interface (JSON-over-stdio, disabled by default)
 telegnosis-core = { path = "../telegnosis-core" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

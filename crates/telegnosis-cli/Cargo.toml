@@ -33,3 +33,4 @@ serial = ["telegnosis-transport/serial"]
 [dev-dependencies]
 tempfile = { workspace = true }
 telegnosis-protocol = { path = "../telegnosis-protocol" }
+telegnosis-node = { path = "../telegnosis-node" }

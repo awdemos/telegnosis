@@ -1,0 +1,195 @@
+use telegnosis_core::sampler::SamplerKind;
+use telegnosis_core::seed::Seed;
+use telegnosis_protocol::crypto::{sign_identity, Identity};
+use telegnosis_protocol::{
+    build_ai_payload, build_message, build_seed_payload, encode_envelope, now_ms, parse_ai_payload,
+    parse_beacon, parse_readout, parse_seed_announcement, validate_payload_schema,
+    validate_received, MessageHeader, MessageType, Reassembler, SignedMessage, FLAG_ENCRYPTED,
+};
+use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
+
+#[test]
+fn encrypted_envelope_roundtrip_and_transplant_rejected() {
+    let alice = Identity::generate();
+    let mallory = Identity::generate();
+    let bob_x_secret = XStaticSecret::from([0x42u8; 32]);
+    let bob_x_pub = XPublicKey::from(&bob_x_secret).to_bytes();
+
+    let msg = build_message(
+        MessageType::Text,
+        b"Alice secret command".to_vec(),
+        &alice,
+        Some(bob_x_pub), // dest arbitrary 32B here, header dest set to public key below
+        0,
+        1_000,
+        1,
+        now_ms(),
+    )
+    .unwrap();
+
+    let enc = telegnosis_protocol::encrypt_with_identity(&msg, &bob_x_pub, &alice).unwrap();
+    assert!(enc.header.flags & FLAG_ENCRYPTED != 0);
+    assert_eq!(enc.header.sender, alice.public);
+    assert!(validate_received(&enc.to_wire_bytes(), now_ms(), None).is_ok());
+    let dec = telegnosis_protocol::decrypt_envelope_payload(&enc, bob_x_secret.as_bytes()).unwrap();
+    assert_eq!(dec, b"Alice secret command");
+
+    // Mallory takes the exact ciphertext and puts it into a new envelope signed by
+    // Mallory with a new msg_id, new expiry, and new dest -> AEAD context must fail.
+    let mallory_msg = SignedMessage {
+        header: MessageHeader {
+            msg_id: [0x99u8; 16],
+            sender: mallory.public,
+            dest: [0x77u8; 32],
+            expires_ms: enc.header.expires_ms + 3_600_000,
+            payload_len: enc.payload.len() as u32,
+            ..enc.header.clone()
+        },
+        payload: enc.payload.clone(),
+        signature: [0u8; 64],
+    };
+    let mut header = mallory_msg.header.clone();
+    header.payload_len = mallory_msg.payload.len() as u32;
+    let sig = sign_identity(
+        &header.encode_header_bytes(),
+        &mallory_msg.payload,
+        &mallory,
+    );
+    let mallory_signed = SignedMessage {
+        header,
+        payload: mallory_msg.payload.clone(),
+        signature: sig,
+    };
+    // Even with a fresh valid outer Ed25519 signature by Mallory (verify outer sig manually):
+    let wire = encode_envelope(
+        &mallory_signed.header,
+        &mallory_signed.payload,
+        mallory_signed.signature,
+    );
+    assert!(
+        validate_received(&wire, now_ms(), None).is_ok(),
+        "outer signature itself is valid"
+    );
+    assert!(telegnosis_protocol::decrypt_envelope_payload(
+        &mallory_signed,
+        bob_x_secret.as_bytes()
+    )
+    .is_err());
+
+    // Changing only dest also breaks AEAD context.
+    let mut dest_tampered_header = enc.header.clone();
+    dest_tampered_header.dest = [0x11u8; 32];
+    let dest_sig = sign_identity(
+        &dest_tampered_header.encode_header_bytes(),
+        &enc.payload,
+        &alice,
+    );
+    let dest_tampered = SignedMessage {
+        header: dest_tampered_header,
+        payload: enc.payload.clone(),
+        signature: dest_sig,
+    };
+    assert!(
+        telegnosis_protocol::decrypt_envelope_payload(&dest_tampered, bob_x_secret.as_bytes())
+            .is_err()
+    );
+
+    // Double-encryption is rejected.
+    assert!(telegnosis_protocol::encrypt_with_identity(&enc, &bob_x_pub, &alice).is_err());
+}
+
+#[test]
+fn encrypt_with_identity_rebinds_sender_to_signer_identity() {
+    let alice = Identity::generate();
+    let bob_ed = Identity::generate();
+    let bob_x_secret = XStaticSecret::from([0x24u8; 32]);
+    let bob_x_pub = XPublicKey::from(&bob_x_secret).to_bytes();
+    let msg = build_message(
+        MessageType::Text,
+        b"hi".to_vec(),
+        &alice,
+        None,
+        0,
+        60_000,
+        1,
+        now_ms(),
+    )
+    .unwrap();
+    let enc = telegnosis_protocol::encrypt_with_identity(&msg, &bob_x_pub, &bob_ed).unwrap();
+    assert_eq!(
+        enc.header.sender, bob_ed.public,
+        "sender header matches signing identity"
+    );
+    let dec = telegnosis_protocol::decrypt_envelope_payload(&enc, bob_x_secret.as_bytes()).unwrap();
+    assert_eq!(dec, b"hi");
+}
+
+#[test]
+fn parse_readout_u32_max_count_never_overflows() {
+    let mut p = Vec::with_capacity(29);
+    p.extend_from_slice(&1.0f64.to_le_bytes()); // cx
+    p.extend_from_slice(&0.5f64.to_le_bytes()); // cy
+    p.extend_from_slice(&1.0f64.to_le_bytes()); // level
+    p.push(1); // sampler
+    p.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(p.len(), 29);
+    assert!(parse_readout(&p).is_err());
+    assert!(validate_payload_schema(MessageType::Readout, &p).is_err());
+}
+
+#[test]
+fn canonical_payload_schema_rules() {
+    let seed = Seed::new(0.285, 0.01, 1.0).unwrap();
+    let beacon_ok = telegnosis_protocol::build_beacon_payload(1, 0, [1u8; 8], 0, 0);
+    assert_eq!(beacon_ok.len(), 23);
+    assert!(parse_beacon(&beacon_ok).is_ok());
+    assert!(validate_payload_schema(MessageType::Beacon, &beacon_ok).is_ok());
+    let mut beacon_long = beacon_ok.clone();
+    beacon_long.extend_from_slice(&[0xAA; 10]);
+    assert!(validate_payload_schema(MessageType::Beacon, &beacon_long).is_err());
+    assert!(parse_beacon(&beacon_long).is_err());
+
+    let s30 = build_seed_payload(&seed, SamplerKind::RuleOfThirds, 1);
+    assert_eq!(s30.len(), 30);
+    assert!(validate_payload_schema(MessageType::SeedAnnouncement, &s30).is_ok());
+    assert!(validate_payload_schema(MessageType::SeedAnnouncement, &s30[..29]).is_ok());
+    let mut s_bad = s30.clone();
+    s_bad[29] = 0xFF;
+    assert!(validate_payload_schema(MessageType::SeedAnnouncement, &s_bad).is_err());
+    let mut s_trail = s30.clone();
+    s_trail.push(0);
+    assert!(validate_payload_schema(MessageType::SeedAnnouncement, &s_trail).is_err());
+    assert!(parse_seed_announcement(&s30).is_ok());
+
+    let big = "x".repeat(70_000);
+    assert!(build_ai_payload(&big).is_err());
+    let small = build_ai_payload("hello ai").unwrap();
+    assert_eq!(parse_ai_payload(&small).unwrap(), "hello ai");
+    assert!(validate_payload_schema(MessageType::AiRequest, &small).is_ok());
+}
+
+#[test]
+fn reassembler_per_owner_quota_protects_other_owners() {
+    let mut r = Reassembler::new(64);
+    let victim_owner = [0x11u8; 8];
+    let attacker_owner = [0x22u8; 8];
+    // Victim has group A (2 fragments) partially buffered at index 0.
+    assert!(r
+        .add_fragment_for_owner([0xAA; 16], victim_owner, 0, 2, b"hello ".to_vec(), 1_000)
+        .unwrap()
+        .is_none());
+    // Attacker floods 64 groups from its single owner key.
+    for g in 0..64u8 {
+        let mut gid = [0u8; 16];
+        gid[0] = g;
+        let _ = r
+            .add_fragment_for_owner(gid, attacker_owner, 0, 2, vec![0xFF; 6], 2_000)
+            .unwrap();
+    }
+    // Victim's remaining fragment must STILL complete its group (not evicted by attacker).
+    let done = r
+        .add_fragment_for_owner([0xAA; 16], victim_owner, 1, 2, b"world!".to_vec(), 3_000)
+        .unwrap()
+        .expect("victim group survived attacker owner churn");
+    assert_eq!(done, b"hello world!".to_vec());
+}

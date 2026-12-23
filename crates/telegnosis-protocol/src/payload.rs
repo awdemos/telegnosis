@@ -34,8 +34,10 @@ pub struct ParsedBeacon {
 }
 
 pub fn parse_beacon(payload: &[u8]) -> ProtocolResult<ParsedBeacon> {
-    if payload.len() < 23 {
-        return Err(ProtocolError::Malformed("beacon payload too short"));
+    if payload.len() != 23 {
+        return Err(ProtocolError::Malformed(
+            "beacon payload must be exactly 23 bytes",
+        ));
     }
     Ok(ParsedBeacon {
         version: payload[0],
@@ -47,7 +49,7 @@ pub fn parse_beacon(payload: &[u8]) -> ProtocolResult<ParsedBeacon> {
 }
 
 // Seed announcement payload layout:
-//   seed 24 bytes | sampler u8 | count u32 LE | flags u8 (asm? no: u8  reserved=0)
+//   seed 24 bytes | sampler u8 | count u32 LE | reserved u8 (=0)
 // = 24 + 1 + 4 + 1 = 30 bytes
 pub const SEED_PAYLOAD_LEN: usize = 24 + 1 + 4 + 1;
 
@@ -129,7 +131,7 @@ pub fn parse_readout(payload: &[u8]) -> ProtocolResult<ParsedReadout> {
         Seed::from_bytes(seed_bytes).map_err(|_| ProtocolError::Malformed("bad seed bytes"))?;
     let sampler = sampler_from_u8(payload[24])?;
     let count = u32::from_le_bytes(payload[25..29].try_into().unwrap()) as usize;
-    if payload.len() != 29 + count {
+    if count != payload.len() - 29 {
         return Err(ProtocolError::Malformed("readout length mismatch"));
     }
     Ok(ParsedReadout {
@@ -148,11 +150,13 @@ pub fn parse_text(payload: &[u8]) -> ProtocolResult<String> {
 }
 
 // AiRequest/AiResponse payload layout: u16 LE body_len + utf8 body
-pub fn build_ai_payload(body: &str) -> Vec<u8> {
+pub fn build_ai_payload(body: &str) -> ProtocolResult<Vec<u8>> {
+    let len = u16::try_from(body.len())
+        .map_err(|_| ProtocolError::Malformed("ai body exceeds u16 length field"))?;
     let mut out = Vec::with_capacity(2 + body.len());
-    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(body.as_bytes());
-    out
+    Ok(out)
 }
 
 pub fn parse_ai_payload(payload: &[u8]) -> ProtocolResult<String> {
@@ -194,7 +198,15 @@ pub fn validate_payload_schema(
     match msg_type {
         MessageType::Beacon | MessageType::Capability => parse_beacon(payload).map(|_| ()),
         MessageType::Text => parse_text(payload).map(|_| ()),
-        MessageType::SeedAnnouncement => parse_seed_announcement(payload).map(|_| ()),
+        MessageType::SeedAnnouncement => {
+            parse_seed_announcement(payload)?;
+            // Canonical encoder writes 30 bytes with reserved byte 29 == 0; 29-byte
+            // legacy form is also allowed. Reject >30 trailing bytes or nonzero reserved byte.
+            if payload.len() > 30 || (payload.len() == 30 && payload[29] != 0) {
+                return Err(ProtocolError::Malformed("non-canonical seed announcement"));
+            }
+            Ok(())
+        }
         MessageType::Readout => parse_readout(payload).map(|_| ()),
         MessageType::Ack => parse_ack(payload).map(|_| ()),
         MessageType::Error => parse_error(payload).map(|_| ()),

@@ -86,6 +86,7 @@ pub fn fingerprint8(public: &[u8; 32]) -> [u8; 8] {
 
 pub const ENCRYPT_MAGIC: u8 = 0xE1;
 pub const ENCRYPTED_HEADER_LEN: usize = 1 + 32 + 12; // magic + ephemeral pubkey + nonce
+pub const AEAD_TAG_LEN: usize = 16;
 
 /// Reject X25519 outputs that collapse to zero: that is the shared secret
 /// produced by low-order (small-subgroup) peer keys, and it makes the
@@ -101,9 +102,17 @@ fn ensure_shared_secret_is_not_low_order(shared: &XSharedSecret) -> Result<(), P
     Ok(())
 }
 
-/// Encrypt a payload to a peer's static X25519 public key.
-/// Output: ENCRYPT_MAGIC || ephemeral_pub(32) || nonce(12) || ciphertext+tag.
+/// Encrypt a payload to a peer's static X25519 public key using legacy fixed AAD.
+/// Prefer `crate::encrypt_with_identity` so AAD binds the ciphertext to envelope context.
 pub fn encrypt_payload(peer_public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, ProtocolError> {
+    encrypt_payload_aad(peer_public, payload, b"telegnosis-enc")
+}
+
+pub(crate) fn encrypt_payload_aad(
+    peer_public: &[u8; 32],
+    payload: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
     let ephemeral = XStaticSecret::random_from_rng(OsRng);
     let ephemeral_pub = XPublicKey::from(&ephemeral);
     let peer = XPublicKey::from(*peer_public);
@@ -122,13 +131,7 @@ pub fn encrypt_payload(peer_public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>
     rng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: payload,
-                aad: b"telegnosis-enc",
-            },
-        )
+        .encrypt(nonce, Payload { msg: payload, aad })
         .map_err(|e| ProtocolError::Crypto(e.to_string()))?;
 
     let mut out = Vec::with_capacity(ENCRYPTED_HEADER_LEN + ct.len());
@@ -139,11 +142,18 @@ pub fn encrypt_payload(peer_public: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// Decrypt a payload with this node's static X25519 secret key.
-/// Input: ENCRYPT_MAGIC || ephemeral_pub(32) || nonce(12) || ciphertext+tag.
+/// Decrypt a payload with this node's static X25519 secret key (legacy fixed AAD).
 pub fn decrypt_payload(
     self_secret: &[u8; 32],
     ciphertext: &[u8],
+) -> Result<Vec<u8>, ProtocolError> {
+    decrypt_payload_aad(self_secret, ciphertext, b"telegnosis-enc")
+}
+
+pub(crate) fn decrypt_payload_aad(
+    self_secret: &[u8; 32],
+    ciphertext: &[u8],
+    aad: &[u8],
 ) -> Result<Vec<u8>, ProtocolError> {
     if ciphertext.len() < ENCRYPTED_HEADER_LEN {
         return Err(ProtocolError::Truncated {
@@ -175,13 +185,7 @@ pub fn decrypt_payload(
     let cipher = ChaCha20Poly1305::new(key);
     let nonce = Nonce::from_slice(nonce_bytes);
     let pt = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ct,
-                aad: b"telegnosis-enc",
-            },
-        )
+        .decrypt(nonce, Payload { msg: ct, aad })
         .map_err(|e| ProtocolError::Crypto(e.to_string()))?;
     Ok(pt)
 }

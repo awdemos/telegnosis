@@ -9,7 +9,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +22,8 @@ use telegnosis_protocol::{
     build_ack_payload, build_message, build_seed_payload, build_text_payload, encode_envelope,
     now_ms, parse_ack, parse_fragment, serialize_fragment, validate_payload_schema,
     validate_received, MessageHeader, MessageType, ProtocolError, Reassembler, ReplayGuard,
-    SignedMessage, FLAG_ACK_REQUESTED, FLAG_FRAGMENT, HEADER_LEN, MAX_PAYLOAD_LEN,
+    SignedMessage, FLAG_ACK_REQUESTED, FLAG_FRAGMENT, HEADER_LEN, MAX_ENVELOPE_LEN, MAX_FRAGMENTS,
+    MAX_PAYLOAD_LEN,
 };
 use telegnosis_transport::Transport;
 use thiserror::Error;
@@ -39,12 +40,17 @@ const DEFAULT_BASE_BACKOFF_MS: u64 = 1_000;
 const DEFAULT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const REPLAY_CAPACITY: usize = 8_192;
 const MAX_INBOX_ENTRIES: usize = 1_024;
+const MAX_INBOX_HEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PEERS: usize = 256;
 const MAX_OUTBOX_ENTRIES: usize = 256;
+const MAX_OUTBOX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SENT_IDS: usize = 512;
 const RATE_WINDOW_MS: u64 = 60_000;
+const CLAIM_LEASE_MS: u64 = 120_000;
+const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CLAIM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum NodeError {
@@ -80,6 +86,8 @@ pub enum NodeError {
     InvalidPeerRef(String),
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("invalid ack: {0}")]
+    InvalidAck(String),
 }
 
 /// A peer destination: full public key or 16-hex-character fingerprint.
@@ -113,7 +121,8 @@ impl FromStr for PeerRef {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Peer {
     pub public_key: [u8; 32],
     pub fingerprint_hex: String,
@@ -122,23 +131,32 @@ pub struct Peer {
     pub beacon_count: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct InboxEntry {
     pub envelope_hex: String,
     pub received_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OutboxEntry {
     pub msg_id_hex: String,
+    #[serde(
+        default,
+        serialize_with = "serialize_frames",
+        deserialize_with = "deserialize_frames"
+    )]
     pub frames: Vec<Vec<u8>>,
     pub attempts: u32,
     pub next_retry_ms: u64,
     pub last_error: Option<String>,
     pub expired: bool,
     pub created_ms: u64,
-    #[serde(default)]
     pub transport_label: String,
+    pub dest: [u8; 32],
+    pub claim_token: u64,
+    pub claim_until_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -156,42 +174,49 @@ struct PersistedState {
     peers: Vec<Peer>,
     inbox: Vec<InboxEntry>,
     outbox: Vec<OutboxEntry>,
-    seen_ids: Vec<(String, u64)>,
+    #[serde(deserialize_with = "deserialize_seen_ids")]
+    seen_ids: Vec<String>,
     sent_ids: Vec<String>,
     send_times: Vec<u64>,
 }
 
-struct StateSnapshot {
+#[derive(Serialize)]
+struct StateView<'a> {
     seq: u32,
-    peers: Vec<Peer>,
-    inbox: Vec<InboxEntry>,
-    outbox: Vec<OutboxEntry>,
-    sent_ids: Vec<String>,
-    send_times: Vec<u64>,
-    replay: ReplayGuard,
+    peers: &'a [Peer],
+    inbox: &'a [InboxEntry],
+    outbox: &'a [OutboxEntry],
+    seen_ids: SeenIdsSer<'a>,
+    sent_ids: &'a [String],
+    send_times: &'a [u64],
 }
 
-impl StateSnapshot {
-    fn from_node(n: &Node) -> Self {
-        Self {
-            seq: n.seq,
-            peers: n.peers.clone(),
-            inbox: n.inbox.clone(),
-            outbox: n.outbox.clone(),
-            sent_ids: n.sent_ids.clone(),
-            send_times: n.send_times.clone(),
-            replay: n.replay.clone(),
-        }
-    }
+struct SeenIdsSer<'a>(&'a ReplayGuard);
 
-    fn restore(self, n: &mut Node) {
-        n.seq = self.seq;
-        n.peers = self.peers;
-        n.inbox = self.inbox;
-        n.outbox = self.outbox;
-        n.sent_ids = self.sent_ids;
-        n.send_times = self.send_times;
-        n.replay = self.replay;
+impl Serialize for SeenIdsSer<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+        for (id, _) in self.0.iter() {
+            seq.serialize_element(&HexBytesSer(&id))?;
+        }
+        seq.end()
+    }
+}
+
+struct HexBytesSer<'a>(&'a [u8]);
+
+impl Serialize for HexBytesSer<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 64];
+        let n = self.0.len().min(32);
+        for (i, b) in self.0[..n].iter().enumerate() {
+            buf[2 * i] = HEX[(b >> 4) as usize];
+            buf[2 * i + 1] = HEX[(b & 0x0f) as usize];
+        }
+        let text = std::str::from_utf8(&buf[..2 * n]).map_err(serde::ser::Error::custom)?;
+        s.serialize_str(text)
     }
 }
 
@@ -203,6 +228,8 @@ pub struct Node {
     pub max_attempts: u32,
     pub base_backoff_ms: u64,
     pub ttl_ms: u64,
+    /// Maximum remaining validity horizon accepted on inbound messages (bounds replay window).
+    pub max_accepted_ttl_ms: u64,
     /// Logical transport label used to avoid retrying entries over a different transport.
     pub transport_label: String,
     pub peers: Vec<Peer>,
@@ -231,12 +258,26 @@ impl fmt::Debug for Node {
 impl Node {
     pub fn create(dir: impl AsRef<Path>) -> Result<Self, NodeError> {
         let dir = dir.as_ref().to_path_buf();
+        let dir_existed = dir.exists();
         fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        if !dir_existed {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
         let secret_path = dir.join("identity.secret");
-        if secret_path.exists() {
+        if secret_path.exists() || fs::symlink_metadata(&secret_path).is_ok() {
             return Err(NodeError::IdentityExists(secret_path));
         }
         let identity = Identity::generate();
+        // Write re-creatable public/state files first; install secret LAST via an
+        // atomic no-clobber hard link so a failure never leaves a partial secret.
+        write_atomic(
+            &dir.join("identity.public"),
+            format!("{}\n", hex::encode(identity.public)).as_bytes(),
+        )?;
+        let state = PersistedState::default();
+        write_state_file(&dir, &state)?;
         match write_secret_0600(&secret_path, &identity.secret) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -244,12 +285,6 @@ impl Node {
             }
             Err(e) => return Err(NodeError::Io(e)),
         }
-        write_atomic(
-            &dir.join("identity.public"),
-            format!("{}\n", hex::encode(identity.public)).as_bytes(),
-        )?;
-        let state = PersistedState::default();
-        write_state_file(&dir, &state)?;
         Ok(Self::from_parts(dir, identity, state))
     }
 
@@ -259,7 +294,7 @@ impl Node {
         if !secret_path.exists() {
             return Err(NodeError::IdentityMissing(secret_path));
         }
-        let raw = fs::read(&secret_path)?;
+        let raw = read_bounded(&secret_path, 1024)?;
         let secret: [u8; 32] = if raw.len() == 32 {
             raw.try_into().map_err(|_| NodeError::InvalidIdentityFile)?
         } else if raw.len() == 64 && raw.iter().all(|b| b.is_ascii_hexdigit()) {
@@ -289,6 +324,7 @@ impl Node {
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             base_backoff_ms: DEFAULT_BASE_BACKOFF_MS,
             ttl_ms: DEFAULT_TTL_MS,
+            max_accepted_ttl_ms: DEFAULT_TTL_MS,
             transport_label: String::new(),
             peers: Vec::new(),
             inbox: Vec::new(),
@@ -304,22 +340,81 @@ impl Node {
     }
 
     fn apply_persisted(&mut self, state: PersistedState) {
+        let now = now_ms();
         let mut replay = ReplayGuard::new(REPLAY_CAPACITY);
-        for (id_hex, ts) in &state.seen_ids {
+        for id_hex in &state.seen_ids {
             if let Ok(bytes) = hex::decode(id_hex) {
                 if bytes.len() == 16 {
                     let mut id = [0u8; 16];
                     id.copy_from_slice(&bytes);
-                    let _ = replay.check(id, *ts);
+                    let _ = replay.check(id, now);
                 }
             }
         }
+
+        // Peers: deduplicate by key and cap at MAX_PEERS (keep most recent entries).
+        let mut peers: Vec<Peer> = Vec::new();
+        let mut seen_pk = std::collections::HashSet::new();
+        for p in state.peers.into_iter().rev() {
+            if seen_pk.insert(p.public_key) {
+                peers.push(p);
+                if peers.len() >= MAX_PEERS {
+                    break;
+                }
+            }
+        }
+        peers.reverse();
+
+        // Inbox: keep newest entries within count and hex byte caps.
+        let mut inbox: Vec<InboxEntry> = Vec::new();
+        let mut inbox_hex_bytes = 0usize;
+        for e in state.inbox.into_iter().rev() {
+            let l = e.envelope_hex.len();
+            if inbox.len() >= MAX_INBOX_ENTRIES
+                || inbox_hex_bytes.saturating_add(l) > MAX_INBOX_HEX_BYTES
+            {
+                break;
+            }
+            inbox_hex_bytes += l;
+            inbox.push(e);
+        }
+        inbox.reverse();
+
+        // Outbox: drop structurally invalid entries, cap count and total decoded frame bytes.
+        let mut outbox: Vec<OutboxEntry> = Vec::new();
+        let mut outbox_bytes = 0usize;
+        for e in state.outbox.into_iter().rev() {
+            let e_bytes: usize = e.frames.iter().map(|f| f.len()).sum();
+            if e.frames.is_empty()
+                || e.frames.len() > MAX_FRAGMENTS
+                || e.frames.iter().any(|f| f.len() > MAX_ENVELOPE_LEN)
+            {
+                continue;
+            }
+            if outbox.len() >= MAX_OUTBOX_ENTRIES
+                || outbox_bytes.saturating_add(e_bytes) > MAX_OUTBOX_BYTES
+            {
+                break;
+            }
+            outbox_bytes += e_bytes;
+            outbox.push(e);
+        }
+        outbox.reverse();
+
         self.seq = state.seq;
-        self.peers = state.peers;
-        self.inbox = state.inbox;
-        self.outbox = state.outbox;
-        self.sent_ids = state.sent_ids;
-        self.send_times = state.send_times;
+        self.peers = peers;
+        self.inbox = inbox;
+        self.outbox = outbox;
+        let mut sent_ids = state.sent_ids;
+        if sent_ids.len() > MAX_SENT_IDS {
+            sent_ids.drain(0..sent_ids.len() - MAX_SENT_IDS);
+        }
+        self.sent_ids = sent_ids;
+        let mut send_times = state.send_times;
+        if send_times.len() > 4_096 {
+            send_times.drain(0..send_times.len() - 4_096);
+        }
+        self.send_times = send_times;
         self.replay = replay;
     }
 
@@ -330,27 +425,23 @@ impl Node {
     }
 
     fn persist_state(&self) -> Result<(), NodeError> {
-        let seen_ids: Vec<(String, u64)> = self
-            .replay
-            .iter()
-            .map(|(id, ts)| (hex::encode(id), ts))
-            .collect();
-        let state = PersistedState {
+        let view = StateView {
             seq: self.seq,
-            peers: self.peers.clone(),
-            inbox: self.inbox.clone(),
-            outbox: self.outbox.clone(),
-            seen_ids,
-            sent_ids: self.sent_ids.clone(),
-            send_times: self.send_times.clone(),
+            peers: &self.peers,
+            inbox: &self.inbox,
+            outbox: &self.outbox,
+            seen_ids: SeenIdsSer(&self.replay),
+            sent_ids: &self.sent_ids,
+            send_times: &self.send_times,
         };
-        write_state_file(&self.dir, &state)
+        let bytes = serde_json::to_vec(&view)?;
+        write_atomic(&self.dir.join("state.json"), &bytes)
     }
 
     /// Run `f` atomically against fresh on-disk state under an exclusive lock.
     /// The boolean in `Ok((value, persist))` controls whether state is written.
-    /// On `Err` or write failure, in-memory state is rolled back to the reloaded
-    /// snapshot and nothing is written. Never call with network I/O inside `f`.
+    /// On `Err` or write failure, in-memory state is restored from the raw state.json
+    /// bytes read under the lock and nothing new is written. Network I/O never runs here.
     fn with_transaction<R>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(R, bool), NodeError>,
@@ -363,20 +454,39 @@ impl Node {
             .open(self.dir.join("node.lock"))?;
         lock_file.lock()?;
         let outcome = (|| {
-            self.reload_from_disk()?;
-            let before = StateSnapshot::from_node(self);
+            let state_path = self.dir.join("state.json");
+            let raw_before = if state_path.exists() {
+                read_bounded(&state_path, MAX_STATE_FILE_BYTES)?
+            } else {
+                Vec::new()
+            };
+            let loaded: PersistedState = if raw_before.is_empty() {
+                PersistedState::default()
+            } else {
+                serde_json::from_slice(&raw_before)?
+            };
+            self.apply_persisted(loaded);
+            let restore_prev = |node: &mut Self| {
+                let prev: PersistedState = if raw_before.is_empty() {
+                    PersistedState::default()
+                } else {
+                    serde_json::from_slice(&raw_before).map_err(NodeError::Json)?
+                };
+                node.apply_persisted(prev);
+                Ok::<(), NodeError>(())
+            };
             match f(self) {
                 Ok((value, should_persist)) => {
                     if should_persist {
                         if let Err(e) = self.persist_state() {
-                            before.restore(self);
+                            restore_prev(self)?;
                             return Err(e);
                         }
                     }
                     Ok(value)
                 }
                 Err(e) => {
-                    before.restore(self);
+                    restore_prev(self)?;
                     Err(e)
                 }
             }
@@ -413,15 +523,16 @@ impl Node {
             p.last_seen_ms = now;
             return;
         }
-        if self.peers.len() >= MAX_PEERS {
-            if let Some((oldest_idx, _)) = self
+        while self.peers.len() >= MAX_PEERS {
+            let Some((oldest_idx, _)) = self
                 .peers
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, p)| p.last_seen_ms)
-            {
-                self.peers.remove(oldest_idx);
-            }
+            else {
+                break;
+            };
+            self.peers.remove(oldest_idx);
         }
         self.peers.push(Peer {
             public_key,
@@ -486,10 +597,15 @@ impl Node {
         if payload.len() > MAX_PAYLOAD_LEN {
             return Err(NodeError::MessageTooLarge);
         }
-        let _ = self.retry_outbox(transport).await?;
+        // Retry due older entries only if outbox is not already full and something
+        // is actually due, so a full outbox returns OutboxFull before emitting frames.
+        let active_before = self.outbox.iter().filter(|e| !e.expired).count();
+        if active_before < MAX_OUTBOX_ENTRIES && self.has_due_outbox(now_ms(), None) {
+            self.retry_outbox_excluding(transport, None).await?;
+        }
         let mtu = transport.mtu().await;
 
-        // Phase 1: validate, rate-limit, and reserve seq/sent_ids under lock BEFORE network I/O.
+        // Phase 1: reserve outbox slot, rate limit token, seq, and sent_ids atomically BEFORE sending.
         let (msg, frames) = self.with_transaction(|node| {
             let now = now_ms();
             let dest = node.resolve_dest(to)?;
@@ -521,15 +637,33 @@ impl Node {
             if node.outbox.len() >= MAX_OUTBOX_ENTRIES {
                 node.evict_expired_outbox();
             }
-            if node.outbox.len() >= MAX_OUTBOX_ENTRIES {
+            let new_bytes: usize = frames.iter().map(|f| f.len()).sum();
+            if node.outbox.len() >= MAX_OUTBOX_ENTRIES
+                || node.outbox_frame_bytes().saturating_add(new_bytes) > MAX_OUTBOX_BYTES
+            {
                 return Err(NodeError::OutboxFull);
             }
+
+            let msg_id_hex = hex::encode(msg.header.msg_id);
+            node.outbox.push(OutboxEntry {
+                msg_id_hex: msg_id_hex.clone(),
+                frames: frames.clone(),
+                attempts: 1,
+                next_retry_ms: now.saturating_add(backoff_ms(node.base_backoff_ms, 1)),
+                last_error: None,
+                expired: node.max_attempts <= 1,
+                created_ms: now,
+                transport_label: node.transport_label.clone(),
+                dest,
+                claim_token: 0,
+                claim_until_ms: 0,
+            });
 
             node.seq = node.seq.wrapping_add(1);
             node.send_times
                 .retain(|t| *t <= now && now - *t < RATE_WINDOW_MS);
             node.send_times.push(now);
-            node.sent_ids.push(hex::encode(msg.header.msg_id));
+            node.sent_ids.push(msg_id_hex);
             if node.sent_ids.len() > MAX_SENT_IDS {
                 let excess = node.sent_ids.len() - MAX_SENT_IDS;
                 node.sent_ids.drain(0..excess);
@@ -540,29 +674,9 @@ impl Node {
         let msg_id_hex = hex::encode(msg.header.msg_id);
         let session_id_hex = hex::encode(msg.header.session_id);
 
-        // Phase 2: network I/O outside the lock.
+        // Phase 2: network I/O outside the lock. Outbox reservation from Phase 1
+        // stays authoritative (cleared only by recipient ACK or expiry/eviction).
         let (sent, error) = send_frames(transport, &frames).await;
-
-        // Phase 3: track for ARQ retransmission until ACKed (or expired), also on full
-        // transport-Ok handoff because lossy/RF links can drop frames silently.
-        let frames_for_retry = frames.clone();
-        self.with_transaction(|node| {
-            if node.outbox.len() >= MAX_OUTBOX_ENTRIES {
-                node.evict_expired_outbox();
-            }
-            let now = now_ms();
-            node.outbox.push(OutboxEntry {
-                msg_id_hex: msg_id_hex.clone(),
-                frames: frames_for_retry,
-                attempts: 1,
-                next_retry_ms: now.saturating_add(backoff_ms(node.base_backoff_ms, 1)),
-                last_error: error.clone(),
-                expired: node.max_attempts <= 1,
-                created_ms: now,
-                transport_label: node.transport_label.clone(),
-            });
-            Ok(((), true))
-        })?;
 
         Ok(SendOutcome {
             msg_id_hex,
@@ -570,6 +684,13 @@ impl Node {
             sent_copies: sent,
             error,
         })
+    }
+
+    fn outbox_frame_bytes(&self) -> usize {
+        self.outbox
+            .iter()
+            .flat_map(|e| e.frames.iter().map(|f| f.len()))
+            .sum()
     }
 
     /// Send a standalone signed Ack for a received inner message without
@@ -580,21 +701,27 @@ impl Node {
         to: [u8; 32],
         acked_msg_id: [u8; 16],
     ) -> Result<(), NodeError> {
-        let seq = self.seq;
-        self.seq = self.seq.wrapping_add(1);
-        let payload = build_ack_payload(acked_msg_id, 0);
-        let msg = build_message(
-            MessageType::Ack,
-            payload,
-            &self.identity,
-            Some(to),
-            0,
-            self.ttl_ms,
-            seq,
-            now_ms(),
-        )?;
-        let wire = msg.to_wire_bytes();
         let mtu = transport.mtu().await;
+        let msg = self.with_transaction(|node| {
+            if 186 + 17 > mtu {
+                return Err(NodeError::FrameBudgetTooSmall(mtu));
+            }
+            let seq = node.seq;
+            node.seq = node.seq.wrapping_add(1);
+            let payload = build_ack_payload(acked_msg_id, 0);
+            let msg = build_message(
+                MessageType::Ack,
+                payload,
+                &node.identity,
+                Some(to),
+                0,
+                node.ttl_ms,
+                seq,
+                now_ms(),
+            )?;
+            Ok((msg, true))
+        })?;
+        let wire = msg.to_wire_bytes();
         if wire.len() > mtu {
             return Err(NodeError::FrameBudgetTooSmall(mtu));
         }
@@ -605,6 +732,11 @@ impl Node {
     }
 
     fn evict_expired_outbox(&mut self) {
+        for e in &mut self.outbox {
+            if e.attempts >= self.max_attempts {
+                e.expired = true;
+            }
+        }
         self.outbox.retain(|e| !e.expired);
     }
 
@@ -612,13 +744,70 @@ impl Node {
         &mut self,
         transport: &mut T,
     ) -> Result<usize, NodeError> {
-        // Phase 1: reserve due entries under lock so concurrent callers do not double-pick them.
+        self.retry_outbox_excluding(transport, None).await
+    }
+
+    fn has_due_outbox(&self, now: u64, exclude_id: Option<&str>) -> bool {
+        self.outbox.iter().any(|e| {
+            if e.expired
+                || e.frames.is_empty()
+                || e.attempts >= self.max_attempts
+                || e.next_retry_ms > now
+            {
+                return false;
+            }
+            if e.claim_token != 0 && e.claim_until_ms > now {
+                return false;
+            }
+            if let Some(ex) = exclude_id {
+                if e.msg_id_hex == ex {
+                    return false;
+                }
+            }
+            e.transport_label.is_empty()
+                || self.transport_label.is_empty()
+                || e.transport_label == self.transport_label
+        })
+    }
+
+    async fn retry_outbox_excluding<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        exclude_id: Option<&str>,
+    ) -> Result<usize, NodeError> {
+        // Cheap fast path: avoid lock and disk reload/fsync when nothing is due locally.
+        if !self.has_due_outbox(now_ms(), exclude_id) {
+            // Reload once to catch entries added by other processes since last transaction.
+            self.reload_from_disk()?;
+            if !self.has_due_outbox(now_ms(), exclude_id) {
+                return Ok(0);
+            }
+        }
+
+        // Phase 1: claim due entries with token leases so slow Phase 2 sends are not re-picked.
         let batch = self.with_transaction(|node| {
             let now = now_ms();
-            let mut due_ids = Vec::new();
+            let mut due = Vec::new();
+            let mut changed = false;
             for e in &mut node.outbox {
-                if e.expired || e.frames.is_empty() || e.next_retry_ms > now {
+                if !e.expired && e.attempts >= node.max_attempts {
+                    e.expired = true;
+                    changed = true;
+                }
+                if e.expired
+                    || e.frames.is_empty()
+                    || e.attempts >= node.max_attempts
+                    || e.next_retry_ms > now
+                {
                     continue;
+                }
+                if e.claim_token != 0 && e.claim_until_ms > now {
+                    continue;
+                }
+                if let Some(ex) = exclude_id {
+                    if e.msg_id_hex == ex {
+                        continue;
+                    }
                 }
                 if !e.transport_label.is_empty()
                     && !node.transport_label.is_empty()
@@ -626,12 +815,13 @@ impl Node {
                 {
                     continue;
                 }
-                let next_att = e.attempts.saturating_add(1);
-                e.next_retry_ms = now.saturating_add(backoff_ms(node.base_backoff_ms, next_att));
-                due_ids.push((e.msg_id_hex.clone(), e.frames.clone()));
+                let token = next_claim_token();
+                e.claim_token = token;
+                e.claim_until_ms = now.saturating_add(CLAIM_LEASE_MS);
+                due.push((e.msg_id_hex.clone(), token, e.frames.clone()));
             }
-            let persist = !due_ids.is_empty();
-            Ok((due_ids, persist))
+            let persist = !due.is_empty() || changed;
+            Ok((due, persist))
         })?;
 
         if batch.is_empty() {
@@ -640,27 +830,34 @@ impl Node {
 
         // Phase 2: send outside lock.
         let mut results = Vec::with_capacity(batch.len());
-        for (id_hex, frames) in &batch {
+        for (id_hex, token, frames) in &batch {
             let (sent, err) = send_frames(transport, frames).await;
-            results.push((id_hex.clone(), sent, err));
+            results.push((id_hex.clone(), *token, sent, err));
         }
 
-        // Phase 3: apply outcomes.
+        // Phase 3: apply outcomes only if our lease token still owns the entry.
         let now = now_ms();
         let delivered_frames = self.with_transaction(|node| {
             let mut delivered_frames = 0usize;
-            for (id_hex, sent, err) in &results {
-                if let Some(e) = node.outbox.iter_mut().find(|e| &e.msg_id_hex == id_hex) {
-                    // Entries stay queued until an Ack arrives or max attempts reached.
+            let mut changed = false;
+            for (id_hex, token, sent, err) in &results {
+                if let Some(e) = node
+                    .outbox
+                    .iter_mut()
+                    .find(|e| &e.msg_id_hex == id_hex && e.claim_token == *token)
+                {
+                    e.claim_token = 0;
+                    e.claim_until_ms = 0;
                     e.attempts = e.attempts.saturating_add(1);
                     e.last_error = err.clone();
                     e.next_retry_ms =
                         now.saturating_add(backoff_ms(node.base_backoff_ms, e.attempts));
                     e.expired = e.attempts >= node.max_attempts;
                     delivered_frames += *sent;
+                    changed = true;
                 }
             }
-            Ok((delivered_frames, true))
+            Ok((delivered_frames, changed))
         })?;
 
         Ok(delivered_frames)
@@ -686,13 +883,14 @@ impl Node {
             if msg_id_index != frag.index {
                 return Err(ProtocolError::Malformed("fragment index/msg_id mismatch").into());
             }
-            // Namespace group by verified outer sender fingerprint and session_id.
-            let mut group_key = [0u8; 16];
-            group_key[..8].copy_from_slice(&fingerprint8(&header.sender));
-            group_key[8..].copy_from_slice(&header.session_id);
+            // Group discriminator from inner msg_id prefix (unique per inner message even
+            // if sender reuses session_id), namespaced by verified outer sender owner.
+            let mut group_id = header.msg_id;
+            group_id[14..16].copy_from_slice(&[0u8; 2]);
+            let owner = fingerprint8(&header.sender);
             match self
                 .reassembler
-                .add_fragment(group_key, frag.index, frag.total, frag.chunk, now)?
+                .add_fragment_for_owner(group_id, owner, frag.index, frag.total, frag.chunk, now)?
             {
                 Some(wire) => {
                     let (ih, ip) = validate_received(&wire, now, None)?;
@@ -708,15 +906,32 @@ impl Node {
         };
 
         validate_payload_schema(inner_header.msg_type, &inner_payload)?;
+        if inner_header.expires_ms.saturating_sub(now) > self.max_accepted_ttl_ms {
+            return Err(
+                ProtocolError::Malformed("message expiry horizon exceeds local maximum").into(),
+            );
+        }
 
         self.with_transaction(|node| {
             if node.replay.contains(&inner_header.msg_id) {
                 return Err(ProtocolError::Duplicate.into());
             }
             if inner_header.msg_type == MessageType::Ack {
-                let (acked_id, _status) = parse_ack(&inner_payload)?;
+                let (acked_id, status) = parse_ack(&inner_payload)?;
                 let ack_hex = hex::encode(acked_id);
-                if !node.sent_ids.contains(&ack_hex) {
+                if inner_header.is_broadcast() {
+                    return Err(NodeError::InvalidAck("broadcast ack refused".into()));
+                }
+                if let Some(entry) = node.outbox.iter().find(|e| e.msg_id_hex == ack_hex) {
+                    if entry.dest != inner_header.sender {
+                        return Err(NodeError::InvalidAck(
+                            "ack signer is not original recipient".into(),
+                        ));
+                    }
+                    if status != 0 {
+                        return Err(NodeError::InvalidAck("nonzero ack status".into()));
+                    }
+                } else if !node.sent_ids.contains(&ack_hex) {
                     return Err(NodeError::UnknownAck);
                 }
                 node.outbox.retain(|e| e.msg_id_hex != ack_hex);
@@ -736,14 +951,22 @@ impl Node {
                 envelope_hex: hex::encode(&complete_wire),
                 received_ms: now,
             });
-            if node.inbox.len() > MAX_INBOX_ENTRIES {
-                let excess = node.inbox.len() - MAX_INBOX_ENTRIES;
-                node.inbox.drain(0..excess);
+            while node.inbox.len() > MAX_INBOX_ENTRIES
+                || node.inbox_hex_bytes() > MAX_INBOX_HEX_BYTES
+            {
+                if node.inbox.is_empty() {
+                    break;
+                }
+                node.inbox.remove(0);
             }
             Ok(((), true))
         })?;
 
         Ok(Some(complete_wire))
+    }
+
+    fn inbox_hex_bytes(&self) -> usize {
+        self.inbox.iter().map(|e| e.envelope_hex.len()).sum()
     }
 
     pub fn record_inbound(&mut self, frame: Vec<u8>) -> Result<(), NodeError> {
@@ -806,12 +1029,45 @@ fn backoff_ms(base_ms: u64, attempts: u32) -> u64 {
     base_ms.saturating_mul(1u64 << shift)
 }
 
+fn next_claim_token() -> u64 {
+    let n = CLAIM_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let raw = now_ms()
+        ^ ((std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ^ (n.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    if raw == 0 {
+        1
+    } else {
+        raw
+    }
+}
+
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, NodeError> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(NodeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(NodeError::Io)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(NodeError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file {} exceeds size limit", path.display()),
+        )));
+    }
+    Ok(buf)
+}
+
 fn read_state_file(dir: &Path) -> Result<PersistedState, NodeError> {
     let path = dir.join("state.json");
     if !path.exists() {
         return Ok(PersistedState::default());
     }
-    let bytes = fs::read(&path)?;
+    let bytes = read_bounded(&path, MAX_STATE_FILE_BYTES)?;
     if bytes.is_empty() {
         return Err(NodeError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -827,17 +1083,32 @@ fn write_state_file(dir: &Path, state: &PersistedState) -> Result<(), NodeError>
 }
 
 fn write_secret_0600(path: &Path, secret: &[u8; 32]) -> std::io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let tmp = path.with_file_name(format!(
+        ".identity.secret.{}.{}.tmp",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(secret)?;
+        file.sync_all()?;
+        drop(file);
+        // Atomic install that fails if destination exists (never overwrites keys).
+        fs::hard_link(&tmp, path)?;
+        fs::remove_file(&tmp)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let mut file = opts.open(path)?;
-    file.write_all(secret)?;
-    file.sync_all()?;
-    Ok(())
+    write_res
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
@@ -848,7 +1119,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
     let write_result = (|| -> Result<(), std::io::Error> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -865,6 +1148,50 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
         }
     }
     Ok(())
+}
+
+fn serialize_frames<S: serde::Serializer>(frames: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(frames.len()))?;
+    for f in frames {
+        seq.serialize_element(&hex::encode(f))?;
+    }
+    seq.end()
+}
+
+fn deserialize_frames<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Vec<u8>>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FrameRepr {
+        Hex(String),
+        Raw(Vec<u8>),
+    }
+    let v: Vec<FrameRepr> = Deserialize::deserialize(d)?;
+    v.into_iter()
+        .map(|f| match f {
+            FrameRepr::Hex(s) => hex::decode(s).map_err(serde::de::Error::custom),
+            FrameRepr::Raw(b) => Ok(b),
+        })
+        .collect()
+}
+
+fn deserialize_seen_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SeenRepr {
+        Hex(String),
+        Pair(String, u64),
+    }
+    let v: Vec<SeenRepr> = Deserialize::deserialize(d)?;
+    Ok(v.into_iter()
+        .map(|s| match s {
+            SeenRepr::Hex(h) => h,
+            SeenRepr::Pair(h, ts) => {
+                let _ = ts;
+                h
+            }
+        })
+        .collect())
 }
 
 const _: () = {

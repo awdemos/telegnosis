@@ -58,7 +58,7 @@ impl<S: SerialIo> SerialTransport<S> {
             if pos == self.rx.len() {
                 return true;
             }
-            if steps >= 128 {
+            if steps >= 64 {
                 return false;
             }
             let Some(len) = self.len_at(pos) else {
@@ -75,7 +75,7 @@ impl<S: SerialIo> SerialTransport<S> {
     /// Find a plausible offset in the buffer that forms complete length-prefixed
     /// frames reaching the end of currently buffered bytes.
     fn resync_to_chain(&mut self) -> bool {
-        let limit = self.rx.len().saturating_sub(3).min(1024);
+        let limit = self.rx.len().saturating_sub(3).min(256);
         for i in 1..limit {
             if let Some(len) = self.len_at(i) {
                 if len <= MAX_SERIAL_FRAME && self.is_valid_chain_to_end(i) {
@@ -123,13 +123,18 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
     async fn recv(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
         let mut chunk = [0u8; 4096];
         loop {
-            if self.rx.len() >= 4 {
+            // Bound synchronous resync work between yields so continuous noise
+            // cannot starve the executor or defeat tokio::time::timeout.
+            let mut popped = 0usize;
+            while self.rx.len() >= 4 && popped < 256 {
                 let len =
                     u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]) as usize;
                 if len > MAX_SERIAL_FRAME {
-                    if !self.resync_to_chain() {
-                        let _ = self.rx.pop_front();
+                    if popped == 0 && self.resync_to_chain() {
+                        continue;
                     }
+                    let _ = self.rx.pop_front();
+                    popped += 1;
                     continue;
                 }
                 if self.rx.len() >= 4 + len {
@@ -137,18 +142,36 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                     self.rx.drain(..4 + len);
                     return Ok(Some(frame));
                 }
+                break;
             }
-            // Bound buffered garbage before reading more.
             while self.rx.len() > MAX_SERIAL_FRAME + 4096 {
                 let _ = self.rx.pop_front();
             }
+            if popped > 0 {
+                tokio::task::yield_now().await;
+            }
+
             match self.io.read(&mut chunk) {
                 Ok(0) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Ok(n) => self.rx.extend(&chunk[..n]),
+                Ok(n) => {
+                    self.rx.extend(&chunk[..n]);
+                    tokio::task::yield_now().await;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Err(TransportError::Closed);
                 }
                 Err(e) => return Err(TransportError::Io(e.to_string())),
             }
@@ -323,6 +346,49 @@ mod tests {
             .expect("task joined")
             .expect("recv ok");
         assert_eq!(got, Some(b"hello".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_maps_to_closed_transport_error() {
+        struct Broken;
+        impl SerialIo for Broken {
+            fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "hup"))
+            }
+            fn read_exact(&mut self, _: &mut [u8]) -> std::io::Result<()> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "hup"))
+            }
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "hup"))
+            }
+        }
+        let mut t = SerialTransport::new(Broken, "broken", 128);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(1), t.recv())
+            .await
+            .expect("returns promptly")
+            .expect_err("closed error");
+        assert_eq!(err, crate::TransportError::Closed);
+    }
+
+    #[tokio::test]
+    async fn continuous_noise_stream_is_preemptible_by_tokio_timeout() {
+        struct Noise;
+        impl SerialIo for Noise {
+            fn write_all(&mut self, _: &[u8]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+                buf.fill(0xFF);
+                Ok(())
+            }
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(0xFF);
+                Ok(buf.len())
+            }
+        }
+        let mut t = SerialTransport::new(Noise, "noise", 128);
+        let res = tokio::time::timeout(std::time::Duration::from_millis(500), t.recv()).await;
+        assert!(res.is_err(), "tokio timeout must preempt noise resync loop");
     }
 
     #[tokio::test]
