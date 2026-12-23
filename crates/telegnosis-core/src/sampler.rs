@@ -50,11 +50,16 @@ pub trait Sampler {
     fn points(&self, aperture: f64) -> Vec<SamplePoint>;
 }
 
+/// Maximum side length for CartesianGrid (caps n*n at ~1M points).
+pub const MAX_GRID_SIDE: usize = 1024;
+/// Maximum point count for linear samplers (caps allocation under ~25 MB).
+pub const MAX_LINEAR_COUNT: usize = 1_048_576;
+
 /// A configured sampler.
 #[derive(Clone, Copy, Debug)]
 pub struct Grid {
     pub kind: SamplerKind,
-    pub count: usize, // n for grid, N for spiral/tripod; ignored for rule-of-thirds (always 9)
+    pub count: usize, // requested n; clamped to safe bounds when evaluated
 }
 
 impl Grid {
@@ -63,6 +68,18 @@ impl Grid {
             kind,
             count: count.max(1),
         }
+    }
+
+    fn side(&self) -> usize {
+        self.count.clamp(1, MAX_GRID_SIDE)
+    }
+
+    fn linear_count(&self) -> usize {
+        self.count.clamp(1, MAX_LINEAR_COUNT)
+    }
+
+    fn per_arm(&self) -> usize {
+        self.count.clamp(1, MAX_LINEAR_COUNT / 3)
     }
 }
 
@@ -73,18 +90,20 @@ impl Sampler for Grid {
     fn count(&self) -> usize {
         match self.kind {
             SamplerKind::RuleOfThirds => 9,
-            SamplerKind::HarmonicTripod => 3 * self.count.max(1),
-            SamplerKind::CartesianGrid => self.count * self.count,
-            _ => self.count,
+            SamplerKind::HarmonicTripod => 3 * self.per_arm(),
+            SamplerKind::CartesianGrid => {
+                let n = self.side();
+                n * n
+            }
+            SamplerKind::VogelSpiral => self.linear_count(),
         }
     }
 
     fn points(&self, aperture: f64) -> Vec<SamplePoint> {
         match self.kind {
             SamplerKind::CartesianGrid => {
-                // n x n grid: count = n^2? Treat `count` as side length for grid.
-                let n = self.count.max(1);
-                let mut pts = Vec::new();
+                let n = self.side();
+                let mut pts = Vec::with_capacity(n * n);
                 for i in 0..n {
                     for j in 0..n {
                         let x = -aperture + 2.0 * aperture * (i as f64 + 0.5) / n as f64;
@@ -95,7 +114,7 @@ impl Sampler for Grid {
                 pts
             }
             SamplerKind::RuleOfThirds => {
-                let mut pts = Vec::new();
+                let mut pts = Vec::with_capacity(9);
                 for i in 0..3 {
                     for j in 0..3 {
                         let x = -aperture + 2.0 * aperture * (i as f64 + 0.5) / 3.0;
@@ -107,8 +126,8 @@ impl Sampler for Grid {
             }
             SamplerKind::VogelSpiral => {
                 let golden_angle = 2.399963229728653; // radians
-                let total = self.count;
-                let mut pts = Vec::new();
+                let total = self.linear_count();
+                let mut pts = Vec::with_capacity(total);
                 for k in 0..total {
                     let r = aperture * ((k as f64 + 0.5) / total as f64).sqrt();
                     let theta = k as f64 * golden_angle;
@@ -120,10 +139,8 @@ impl Sampler for Grid {
                 pts
             }
             SamplerKind::HarmonicTripod => {
-                // 3 arms at 0, 120, 240 deg; k points per arm at radii.
-                // total = 3 * per_arm; reuse count as per_arm.
-                let per_arm = self.count.max(1);
-                let mut pts = Vec::new();
+                let per_arm = self.per_arm();
+                let mut pts = Vec::with_capacity(3 * per_arm);
                 for arm in 0..3 {
                     let base = arm as f64 * (2.0 * std::f64::consts::PI / 3.0);
                     for k in 0..per_arm {
@@ -191,5 +208,15 @@ mod tests {
         let p1 = g.points(0.7);
         let p2 = g.points(0.7);
         assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn extreme_counts_never_overflow() {
+        let g = Grid::new(SamplerKind::HarmonicTripod, usize::MAX);
+        assert!(g.count() <= MAX_LINEAR_COUNT);
+        assert_eq!(g.points(1.0).len(), g.count());
+        let c = Grid::new(SamplerKind::CartesianGrid, usize::MAX);
+        assert!(c.count() <= MAX_LINEAR_COUNT);
+        assert_eq!(c.points(1.0).len(), c.count());
     }
 }

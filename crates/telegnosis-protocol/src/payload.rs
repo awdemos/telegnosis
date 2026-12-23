@@ -184,6 +184,24 @@ pub fn parse_ack(payload: &[u8]) -> ProtocolResult<([u8; 16], u8)> {
     Ok((id, payload[16]))
 }
 
+/// Validate that a payload matches the schema of its declared message type.
+/// Used at ingest so malformed typed payloads are rejected before persistence.
+pub fn validate_payload_schema(
+    msg_type: crate::message::MessageType,
+    payload: &[u8],
+) -> ProtocolResult<()> {
+    use crate::message::MessageType;
+    match msg_type {
+        MessageType::Beacon | MessageType::Capability => parse_beacon(payload).map(|_| ()),
+        MessageType::Text => parse_text(payload).map(|_| ()),
+        MessageType::SeedAnnouncement => parse_seed_announcement(payload).map(|_| ()),
+        MessageType::Readout => parse_readout(payload).map(|_| ()),
+        MessageType::Ack => parse_ack(payload).map(|_| ()),
+        MessageType::Error => parse_error(payload).map(|_| ()),
+        MessageType::AiRequest | MessageType::AiResponse => parse_ai_payload(payload).map(|_| ()),
+    }
+}
+
 // Error payload: code u8 + utf8 body
 pub fn build_error_payload(code: u8, body: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + body.len());

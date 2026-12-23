@@ -234,13 +234,12 @@ async fn fragmentation_reassembly_out_of_order_and_duplicate() {
             completed.push(w);
         }
     }
-    let dup_outer_err = b
+    // Re-delivered lone outer fragment after completion is buffered harmlessly (or ignored);
+    // it can never create a second inbox entry without passing inner replay validation.
+    let _ = b
         .handle_inbound(&duplicate_outer)
-        .expect_err("duplicate outer frame rejected");
-    assert!(matches!(
-        dup_outer_err,
-        NodeError::Protocol(telegnosis_protocol::ProtocolError::Duplicate)
-    ));
+        .expect("lone re-delivered fragment buffered harmlessly");
+    assert_eq!(b.inbox.len(), 1);
     assert_eq!(
         completed.len(),
         1,
@@ -310,11 +309,37 @@ async fn outbox_retries_persist_and_expire() {
     good_link.outbox = queue.clone();
     let sent = reopened.retry_outbox(&mut good_link).await.expect("retry");
     assert_eq!(sent, 1);
-    assert!(
-        reopened.outbox.is_empty(),
-        "delivered entry removed from outbox"
+    assert_eq!(
+        reopened.outbox.len(),
+        1,
+        "unacknowledged entry stays queued until ACKed"
     );
     assert_eq!(queue.lock().expect("lock").len(), 1);
+
+    let ack_payload = telegnosis_protocol::build_ack_payload(
+        hex::decode(&outcome.msg_id_hex)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        0,
+    );
+    let ack_wire = telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Ack,
+        ack_payload,
+        dest.identity(),
+        Some(reopened.identity().public),
+        0,
+        60_000,
+        1,
+        now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    reopened.handle_inbound(&ack_wire).expect("ack accepted");
+    assert!(
+        reopened.outbox.is_empty(),
+        "ACK removes matching outbox entry"
+    );
 
     let (mut failing, _fail_q) = TestLink::new(512);
     failing.fail_send = true;

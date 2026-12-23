@@ -21,6 +21,7 @@ telegnosis-transport = { path = "../telegnosis-transport" }
 telegnosis-node = { path = "../telegnosis-node" }
 telegnosis-ai = { path = "../telegnosis-ai" }
 hex = { workspace = true }
+tempfile = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rand = { workspace = true }
@@ -31,3 +32,4 @@ serial = ["telegnosis-transport/serial"]
 
 [dev-dependencies]
 tempfile = { workspace = true }
+telegnosis-protocol = { path = "../telegnosis-protocol" }

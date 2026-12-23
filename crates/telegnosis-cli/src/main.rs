@@ -151,20 +151,74 @@ impl Config {
         if self.transmission.max_frame_size == 0 || self.transmission.max_frame_size > 4096 {
             errs.push("transmission.max_frame_size must be 1..=4096".into());
         }
+        if self.transmission.duty_cycle_pct > 100 {
+            errs.push("transmission.duty_cycle_pct must be 0..=100".into());
+        }
         for (name, t) in &self.transports {
+            if !(64..=65_507).contains(&t.mtu) {
+                errs.push(format!(
+                    "transport {name}: mtu must be 64..=65507, got {}",
+                    t.mtu
+                ));
+            }
             match t.kind.as_str() {
-                "loopback" | "lossy" => {}
-                "udp" => {
-                    if t.local.is_none() {
-                        errs.push(format!("transport {name}: missing local addr"));
+                "loopback" => {}
+                "lossy" => {
+                    for (field, p) in [
+                        ("loss_pct", t.loss_pct),
+                        ("duplicate_pct", t.duplicate_pct),
+                        ("corrupt_pct", t.corrupt_pct),
+                        ("reorder_pct", t.reorder_pct),
+                    ] {
+                        if let Some(v) = p {
+                            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                                errs.push(format!(
+                                    "transport {name}: {field} must be a finite value in 0.0..=1.0, got {v}"
+                                ));
+                            }
+                        }
                     }
-                    if t.peer.is_none() {
-                        errs.push(format!("transport {name}: missing peer addr"));
+                    if let Some(ms) = t.latency_ms {
+                        if ms > 60_000 {
+                            errs.push(format!(
+                                "transport {name}: latency_ms must be <= 60000, got {ms}"
+                            ));
+                        }
+                    }
+                    if let Some(ms) = t.jitter_ms {
+                        if ms > 60_000 {
+                            errs.push(format!(
+                                "transport {name}: jitter_ms must be <= 60000, got {ms}"
+                            ));
+                        }
                     }
                 }
+                "udp" => match (t.local.as_deref(), t.peer.as_deref()) {
+                    (Some(l), Some(p)) => {
+                        if l.parse::<std::net::SocketAddr>().is_err() {
+                            errs.push(format!("transport {name}: invalid local addr '{l}'"));
+                        }
+                        if p.parse::<std::net::SocketAddr>().is_err() {
+                            errs.push(format!("transport {name}: invalid peer addr '{p}'"));
+                        }
+                    }
+                    _ => {
+                        if t.local.is_none() {
+                            errs.push(format!("transport {name}: missing local addr"));
+                        }
+                        if t.peer.is_none() {
+                            errs.push(format!("transport {name}: missing peer addr"));
+                        }
+                    }
+                },
                 "serial" => {
                     if t.port.is_none() {
                         errs.push(format!("transport {name}: missing port"));
+                    }
+                    if let Some(baud) = t.baud {
+                        if baud == 0 || baud > 4_000_000 {
+                            errs.push(format!("transport {name}: baud must be 1..=4000000"));
+                        }
                     }
                 }
                 other => errs.push(format!("transport {name}: unknown kind '{other}'")),
@@ -460,10 +514,29 @@ fn cmd_seed_inspect(seed_str: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_count_for_kind(kind: SamplerKind, count: usize) -> Result<u32> {
+    use telegnosis_core::sampler::{MAX_GRID_SIDE, MAX_LINEAR_COUNT};
+    let max = if kind == SamplerKind::CartesianGrid {
+        MAX_GRID_SIDE
+    } else {
+        MAX_LINEAR_COUNT
+    };
+    if count == 0 || count > max {
+        bail!("count for {} must be 1..={max}, got {count}", kind.as_str());
+    }
+    u32::try_from(count).context("count exceeds u32::MAX")
+}
+
+fn validate_cfg_or_bail(cfg: &Config) -> Result<()> {
+    cfg.validated()
+        .map_err(|errs| anyhow::anyhow!("config invalid: {}", errs.join("; ")))
+}
+
 fn cmd_seed_synthesize(seed_str: &str, sampler_str: &str, count: usize) -> Result<()> {
     let seed = parse_seed_arg(seed_str)?;
     let kind = SamplerKind::from_str_opt(sampler_str)
         .ok_or_else(|| anyhow::anyhow!("unknown sampler '{sampler_str}' (expected cartesian-grid, rule-of-thirds, vogel-spiral, harmonic-tripod)"))?;
+    validate_count_for_kind(kind, count)?;
     let g = Grid::new(kind, count);
     let stats = synthesize_weights(&seed, &g);
     let max_w = stats.weights.iter().cloned().fold(0.0f64, f64::max);
@@ -503,6 +576,12 @@ async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
                 .join(", ")
         )
     })?;
+    if !(64..=65_507).contains(&t.mtu) {
+        bail!(
+            "transport '{which}' mtu must be 64..=65507, got {} (reject 0 or oversized allocations)",
+            t.mtu
+        );
+    }
     match t.kind.as_str() {
         "loopback" => {
             // Keep the peer half alive for the lifetime of the transport so sends
@@ -533,7 +612,7 @@ async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
             if let Some(v) = t.reorder_pct {
                 config.reorder_pct = v;
             }
-            config.mtu = t.mtu.max(1);
+            config.mtu = t.mtu;
             if let Some(v) = t.seed {
                 config.seed = v;
             }
@@ -548,7 +627,7 @@ async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
                 t.local.as_deref().context("missing local addr")?.parse()?;
             let peer: std::net::SocketAddr =
                 t.peer.as_deref().context("missing peer addr")?.parse()?;
-            let tr = UdpTransport::bind("cli-udp", local, peer, t.mtu.max(1)).await?;
+            let tr = UdpTransport::bind("cli-udp", local, peer, t.mtu).await?;
             Ok(TransportKind::Udp(tr))
         }
         "serial" => {
@@ -556,9 +635,12 @@ async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
             {
                 let port = t.port.as_deref().context("missing serial port")?;
                 let baud = t.baud.unwrap_or(9600);
+                if baud == 0 {
+                    bail!("serial baud must be > 0");
+                }
                 let sp = telegnosis_transport::serial::real::SerialPort::open(port, baud)
                     .map_err(|e| anyhow::anyhow!("opening serial port {port}: {e}"))?;
-                let tr = telegnosis_transport::SerialTransport::new(sp, "cli-serial", t.mtu.max(1));
+                let tr = telegnosis_transport::SerialTransport::new(sp, "cli-serial", t.mtu);
                 Ok(TransportKind::Serial(tr))
             }
             #[cfg(not(feature = "serial"))]
@@ -638,12 +720,14 @@ impl Transport for TransportKind {
 
 async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]) -> Result<()> {
     let cfg = Config::load(cli.config.as_deref())?;
+    validate_cfg_or_bail(&cfg)?;
     require_transmission(&cfg)?;
     let text = msg.join(" ");
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
     node.max_frame_size = cfg.transmission.max_frame_size;
+    node.transport_label = transport_name.to_string();
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
     let result = node.send_text(&mut t, &dest_ref, &text).await?;
@@ -666,18 +750,21 @@ async fn cmd_send_seed(
     count: usize,
 ) -> Result<()> {
     let cfg = Config::load(cli.config.as_deref())?;
+    validate_cfg_or_bail(&cfg)?;
     require_transmission(&cfg)?;
     let seed = parse_seed_arg(seed_str)?;
     let kind = SamplerKind::from_str_opt(sampler_str)
         .ok_or_else(|| anyhow::anyhow!("unknown sampler '{sampler_str}'"))?;
+    let count_u32 = validate_count_for_kind(kind, count)?;
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
     node.max_frame_size = cfg.transmission.max_frame_size;
+    node.transport_label = transport_name.to_string();
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
     let result = node
-        .send_seed(&mut t, &dest_ref, &seed, kind, count as u32)
+        .send_seed(&mut t, &dest_ref, &seed, kind, count_u32)
         .await?;
     println!("transport: {}", render_transport_name(transport_name));
     println!("seed:      {}", seed.to_compact_string());
@@ -692,8 +779,10 @@ async fn cmd_send_seed(
 
 async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     let cfg = Config::load(cli.config.as_deref())?;
+    validate_cfg_or_bail(&cfg)?;
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
+    node.transport_label = transport_name.to_string();
 
     // AI adapter (disabled by default).
     let mut ai: Option<telegnosis_ai::StdioAiAdapter> = None;
@@ -714,20 +803,35 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
         "state dir: {}",
         node_dir_from_config(&cfg, cli.dir.as_deref()).display()
     );
+    let mut err_backoff_ms: u64 = 50;
     loop {
-        let frame = match t.recv().await {
-            Ok(Some(f)) => f,
+        let recv_res = if cfg.transmission.allow_send {
+            tokio::time::timeout(std::time::Duration::from_secs(1), t.recv())
+                .await
+                .ok()
+        } else {
+            Some(t.recv().await)
+        };
+        let Some(recv_res) = recv_res else {
+            if let Err(e) = node.retry_outbox(&mut t).await {
+                println!("(outbox retry error: {e})");
+            }
+            continue;
+        };
+        let frame = match recv_res {
+            Ok(Some(f)) => {
+                err_backoff_ms = 50;
+                f
+            }
             Ok(None) => {
                 println!("(link closed)");
                 break;
             }
             Err(e) => {
                 println!("(recv error: {e})");
-                if once {
-                    break;
-                } else {
-                    continue;
-                }
+                tokio::time::sleep(std::time::Duration::from_millis(err_backoff_ms)).await;
+                err_backoff_ms = (err_backoff_ms * 2).min(5_000);
+                continue;
             }
         };
         // validate + persist (fragments are buffered until reassembled)
@@ -739,50 +843,75 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
                 continue;
             }
         };
-        print_message(&complete)?;
+        if let Err(e) = print_message(&complete) {
+            println!("(display error: {e})");
+        }
+        // Acknowledge direct, non-broadcast messages that requested an ACK, and only
+        // when transmission is enabled for this node (receive-only never transmits).
+        if cfg.transmission.allow_send {
+            if let Ok(env) = telegnosis_protocol::decode_envelope(&complete) {
+                if env.header.flags & telegnosis_protocol::FLAG_ACK_REQUESTED != 0
+                    && !env.header.is_broadcast()
+                {
+                    if let Err(e) = node
+                        .send_ack(&mut t, env.header.sender, env.header.msg_id)
+                        .await
+                    {
+                        println!("(ack send error: {e})");
+                    }
+                }
+            }
+        }
         // AI decision (no auto-transmission; drafts only)
         if let Some(adapter) = ai.as_mut() {
-            let (header, payload) = validate_received(&complete, now_ms(), None)?;
-            let sender_fp = hex::encode(fingerprint8(&header.sender));
-            let inbound = telegnosis_ai::AiInbound {
-                msg_id_hex: hex::encode(header.msg_id),
-                msg_type: header.msg_type.to_u8(),
-                sender_fingerprint_hex: sender_fp,
-                text: if header.msg_type == MessageType::Text {
-                    parse_text(&payload).ok()
-                } else {
-                    None
-                },
-                seed: if header.msg_type == MessageType::SeedAnnouncement {
-                    parse_seed_announcement(&payload).ok().map(|ann| ann.seed)
-                } else {
-                    None
-                },
-                seed_sampler: if header.msg_type == MessageType::SeedAnnouncement {
-                    parse_seed_announcement(&payload).ok().map(|a| a.sampler)
-                } else {
-                    None
-                },
-                readout_available: header.msg_type == MessageType::Readout,
-            };
-            match adapter.on_message(&inbound) {
-                Ok(decision) => match decision.kind {
-                    telegnosis_ai::AiDecisionKind::ReplyDraft => {
-                        println!(
-                            "AI (draft — NOT sent): {}",
-                            decision.text.unwrap_or_default()
-                        );
+            if let Ok((header, payload)) = validate_received(&complete, now_ms(), None) {
+                let sender_fp = hex::encode(fingerprint8(&header.sender));
+                let inbound = telegnosis_ai::AiInbound {
+                    msg_id_hex: hex::encode(header.msg_id),
+                    msg_type: header.msg_type.to_u8(),
+                    sender_fingerprint_hex: sender_fp,
+                    text: if header.msg_type == MessageType::Text {
+                        parse_text(&payload).ok()
+                    } else {
+                        None
+                    },
+                    seed: if header.msg_type == MessageType::SeedAnnouncement {
+                        parse_seed_announcement(&payload).ok().map(|ann| ann.seed)
+                    } else {
+                        None
+                    },
+                    seed_sampler: if header.msg_type == MessageType::SeedAnnouncement {
+                        parse_seed_announcement(&payload).ok().map(|a| a.sampler)
+                    } else {
+                        None
+                    },
+                    readout_available: header.msg_type == MessageType::Readout,
+                };
+                match adapter.on_message(&inbound) {
+                    Ok(decision) => {
+                        match decision.kind {
+                            telegnosis_ai::AiDecisionKind::ReplyDraft => {
+                                println!(
+                                    "AI (draft — NOT sent): {}",
+                                    decision.text.unwrap_or_default()
+                                );
+                            }
+                            telegnosis_ai::AiDecisionKind::ReconstructSeed => {
+                                println!("AI: wants to reconstruct the seed (seed announcement observed)");
+                            }
+                            telegnosis_ai::AiDecisionKind::Escalate => {
+                                println!("AI: escalation requested")
+                            }
+                            telegnosis_ai::AiDecisionKind::Ignore => {}
+                            telegnosis_ai::AiDecisionKind::AnnounceSeed => {
+                                println!(
+                                    "AI: asked to announce seed — transmission disabled by default"
+                                );
+                            }
+                        }
                     }
-                    telegnosis_ai::AiDecisionKind::ReconstructSeed => {
-                        println!("AI: wants to reconstruct the seed (seed announcement observed)");
-                    }
-                    telegnosis_ai::AiDecisionKind::Escalate => println!("AI: escalation requested"),
-                    telegnosis_ai::AiDecisionKind::Ignore => {}
-                    telegnosis_ai::AiDecisionKind::AnnounceSeed => {
-                        println!("AI: asked to announce seed — transmission disabled by default");
-                    }
-                },
-                Err(e) => println!("AI error: {e}"),
+                    Err(e) => println!("AI error: {e}"),
+                }
             }
         }
         if once {
@@ -1032,22 +1161,22 @@ async fn cmd_self_test() -> Result<()> {
     Ok(())
 }
 
-fn tempfile_dir(prefix: &str) -> Result<PathBuf> {
-    let tmp = std::env::temp_dir().join(format!("fl-demo-{}-{}", prefix, std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)?;
-    Ok(tmp)
-}
-
 async fn cmd_simulate_demo() -> Result<()> {
     println!("=== Telegnosis Link simulate demo — two independent nodes over loopback ===\n");
-    let dir_a = tempfile_dir("a")?;
-    let dir_b = tempfile_dir("b")?;
+    // RAII tempdir guards: unique 0700 directories removed on every exit path.
+    let tmp_a = tempfile::Builder::new()
+        .prefix("telegnosis-demo-a-")
+        .tempdir()?;
+    let tmp_b = tempfile::Builder::new()
+        .prefix("telegnosis-demo-b-")
+        .tempdir()?;
+    let dir_a = tmp_a.path();
+    let dir_b = tmp_b.path();
     println!("state A: {:?}", dir_a);
     println!("state B: {:?}\n", dir_b);
 
-    let mut node_a = Node::create(&dir_a)?;
-    let mut node_b = Node::create(&dir_b)?;
+    let mut node_a = Node::create(dir_a)?;
+    let mut node_b = Node::create(dir_b)?;
     node_b.upsert_peer(node_a.identity().public, Some("node-a".into()))?;
     node_a.upsert_peer(node_b.identity().public, Some("node-b".into()))?;
 
@@ -1196,8 +1325,6 @@ async fn cmd_simulate_demo() -> Result<()> {
     println!();
     if ok {
         println!("=== demo PASS ===");
-        let _ = std::fs::remove_dir_all(&dir_a);
-        let _ = std::fs::remove_dir_all(&dir_b);
         Ok(())
     } else {
         println!("=== demo FAIL ===");

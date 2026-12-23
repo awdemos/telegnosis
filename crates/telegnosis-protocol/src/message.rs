@@ -148,7 +148,9 @@ impl MessageHeader {
         let msg_type =
             MessageType::from_u8(bytes[3]).ok_or(ProtocolError::UnknownType(bytes[3]))?;
         let flags = bytes[4];
-        // reserved byte ignored on read
+        if bytes[5] != 0 {
+            return Err(ProtocolError::Malformed("nonzero reserved header byte"));
+        }
         let mut msg_id = [0u8; 16];
         msg_id.copy_from_slice(&bytes[6..22]);
         let mut session_id = [0u8; 8];

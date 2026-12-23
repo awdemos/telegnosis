@@ -25,7 +25,7 @@ Build the CLI with real serial port support using:
 cargo build --release -p telegnosis-cli --features serial
 ```
 
-This compiles `serialport` with `default-features = false` (no `libudev` requirement). The CLI opens `port` from the transport config at `baud` (default 9600) and passes length-prefixed envelopes through `SerialTransport`. Without `--features serial`, a serial transport config passes `config-validate` but `send`/`listen` refuse to open it and tell you to rebuild with `--features serial`.
+This compiles `serialport` with `default-features = false` (no `libudev` requirement). The CLI opens `port` from the transport config at `baud` (default 9600) and passes length-prefixed envelopes through `SerialTransport`. `SerialTransport` buffers partial prefixes and payloads across read timeouts (never discarding partial `read_exact` bytes), resyncs after implausible length prefixes by scanning for complete frame chains reaching buffered data, and keeps reading on idle timeouts rather than returning a false end-of-link. Without `--features serial`, a serial transport config passes `config-validate` but `send`/`listen` refuse to open it and tell you to rebuild with `--features serial`.
 
 ### Radio transceiver / SDR modem
 

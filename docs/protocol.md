@@ -95,19 +95,20 @@ Implemented in `telegnosis-protocol::fragment` and orchestrated by `telegnosis-n
 
 - The full original signed envelope wire bytes are split into chunks of at most `budget - 190` bytes (where 190 = 186 envelope overhead + 4 fragment header bytes).
 - Each fragment's payload is `fragment_index u16 LE || fragment_total u16 LE || chunk` (`fragment_payload` / `serialize_fragment`). Budgets of 190 bytes or less cannot carry a fragment and are rejected.
-- Each fragment is wrapped in its own signed outer envelope of the same `msg_type` with the `FRAGMENT` (0x02) flag set, the original `session_id`, a unique fragment `msg_id` (original `msg_id` with byte 0 XORed by `0xFF` and bytes 14..16 replaced by fragment index LE), and its own Ed25519 signature and CRC-32.
-- Fragments may arrive out of order; `Reassembler` (bounded reassembly, `MAX_FRAGMENTS = 64`, `MAX_REASSEMBLY_BUFFER = 8192` bytes) buffers chunks and returns the original envelope wire bytes once all fragments of the group are present.
-- The receiver validates each outer fragment (signature, expiry, outer fragment msg_id in replay guard) and then validates the reassembled inner envelope end to end (signature, expiry, original msg_id in replay guard, destination check). Duplicate outer fragment frames are rejected as replays without breaking reassembly.
-- Replay guard is seeded from persisted seen-IDs in `state.json` so replay protection survives restarts.
+- Each fragment is wrapped in its own signed outer envelope of the same `msg_type` with the `FRAGMENT` (0x02) flag set, the original `session_id`, a unique fragment `msg_id` (original `msg_id` with byte 0 XORed by `0xFF` and bytes 14..16 replaced by fragment index LE), and its own Ed25519 signature and CRC-32. Receivers require `msg_id[14..16]` to equal the fragment `index`.
+- Fragments may arrive out of order; reassembly groups are keyed by `(fingerprint8(verified outer sender), outer session_id)` so fragments signed by other keys cannot mix into the group. `Reassembler` deduplicates repeated fragment indices idempotently, enforces `MAX_REASSEMBLY_BUFFER = 8192` per group on insertion (not only at completion), and also enforces a global partial-byte budget of `max_entries * MAX_REASSEMBLY_BUFFER` (`MAX_FRAGMENTS = 64`).
+- Outer fragments are validated for signature, expiry, and destination but are NOT inserted into the message-level replay guard, so retransmitted fragments after partial loss are accepted. Duplicate buffered fragment indices are ignored by `Reassembler`. Once reassembled, the inner envelope is validated end to end (signature, expiry, original inner `msg_id` in replay guard, destination check, payload schema for `msg_type`). Replays of the completed inner `msg_id` are rejected as `Duplicate` and never duplicate inbox entries.
+- Replay guard uses deterministic insertion-order eviction (never wall-clock timestamps), is bounded at 8,192 IDs in `Node`, and is persisted atomically with inbox/peers in `state.json` (under an exclusive `node.lock` transaction with reload-before-write) so replay protection survives restarts and concurrent state updates do not clobber each other.
 
 ## 6. Validation rules (reject anything else)
 
-- magic, version, type known
+- magic, version, type known, reserved byte (`bytes[5]`) == 0
 - header length = exactly HEADER_LEN (118)
-- payload_len within [0, 4096] and total ≤ 8192
-- CRC-32/IEEE over header||payload matches
-- Ed25519 signature verifies over header||payload
-- expires_ms > now (reject expired)
+- payload_len within [0, 4096] and total ≤ 8192, with no trailing bytes
+- CRC-32/IEEE over header||payload||signature matches
+- Ed25519 signature verifies over the exact received header bytes || payload
+- expires_ms != 0 and expires_ms > now (reject expired, including exact boundary `expires_ms == now`)
+- payload conforms to `msg_type` schema (`validate_payload_schema`, including valid UTF-8 for Text/Error/AI)
 - seen not in replay guard
 - sampler_u8 known, seed bytes finite, level in range
 - Ack: msg_id must match a pending send; Error: code 0 is valid
@@ -119,11 +120,12 @@ X25519 static + ephemeral, HKDF-SHA256 ("telegnosis-enc-v1"), ChaCha20-Poly1305,
 
 ## 8. Acknowledgment & retry
 
-- `FLAG_ACK_REQUESTED` requests a receiver ack
-- `telegnosis-node` tracks outbox entries with `attempts`, `next_retry_ms`, `last_error`
-- backoff = base_backoff_ms × 2^min(attempts, 8), capped at 2^8 — 4 attempts by default (configurable)
-- entries older than max_attempts are marked `expired` (not silently dropped)
-- replay guard persists seen msg_ids; `loaded seen` survives restart
+- `FLAG_ACK_REQUESTED` is set by `telegnosis-node` on direct (non-broadcast) messages to request a receiver ack. Broadcasts never request ACKs (avoids ACK storms).
+- Receivers running `telegnosis listen` with `allow_send = true` reply with a signed `Ack` (`msg_id` of the inner message) for valid non-broadcast messages with `FLAG_ACK_REQUESTED`. Nodes with `allow_send = false` never transmit ACKs or retries.
+- `telegnosis-node` tracks all sent unacknowledged messages in a bounded outbox (max 256 active entries, `OutboxFull` is returned BEFORE sending any frames if full) with `attempts`, `next_retry_ms`, `last_error`, and `transport_label` (retries only run on a matching transport label). Outbox entries stay queued across `state.json` restarts until a valid signed `Ack` referencing their `msg_id` (and in `sent_ids`) arrives and clears them, or until marked `expired`.
+- backoff = base_backoff_ms × 2^min(attempts, 8), capped at 2^8. 4 attempts by default (1 initial + 3 retries, configurable via `max_attempts`); entries reaching `max_attempts` are marked `expired` and kept in `outbox` rather than silently dropped (expired entries are reclaimed before `OutboxFull` when adding new entries).
+- Retries run on subsequent sends and on a ~1-second timer tick during `telegnosis listen` (when `allow_send = true`). Retransmissions resend the original signed frames; outer fragment dedup and inner replay guards make duplicate delivery idempotent at the application inbox.
+- Replay guard persists seen msg_ids; loaded seen-IDs survive restart.
 
 ## 9. Error codes
 

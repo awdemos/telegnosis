@@ -84,25 +84,41 @@ pub fn serialize_fragment(index: u16, total: u16, chunk: &[u8]) -> Vec<u8> {
 }
 
 /// Bounded reassembly state machine keyed by msg_id.
-#[derive(Default)]
 pub struct Reassembler {
     in_progress: HashMap<[u8; 16], ReassemblyState>,
     max_entries: usize,
+    buffered_bytes: usize,
+    max_total_bytes: usize,
 }
 
-#[derive(Default)]
+impl Default for Reassembler {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
 struct ReassemblyState {
     total: u16,
     chunks: Vec<Option<Vec<u8>>>,
     created_ms: u64,
+    byte_len: usize,
 }
 
 impl Reassembler {
     pub fn new(max_entries: usize) -> Self {
+        let entries = max_entries.max(1);
         Self {
             in_progress: HashMap::new(),
-            max_entries,
+            max_entries: entries,
+            buffered_bytes: 0,
+            max_total_bytes: entries.saturating_mul(MAX_REASSEMBLY_BUFFER),
         }
+    }
+
+    fn remove_group(&mut self, key: &[u8; 16]) -> Option<ReassemblyState> {
+        let state = self.in_progress.remove(key)?;
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(state.byte_len);
+        Some(state)
     }
 
     /// Add a verified fragment; returns the reassembled full payload when all
@@ -121,16 +137,24 @@ impl Reassembler {
         if index >= total {
             return Err(ProtocolError::Malformed("fragment index out of range"));
         }
+        if let Some(existing) = self.in_progress.get(&msg_id) {
+            if existing.total != total {
+                return Err(ProtocolError::Malformed("inconsistent fragment totals"));
+            }
+            if existing.chunks[index as usize].is_some() {
+                return Ok(None);
+            }
+        }
+
         if !self.in_progress.contains_key(&msg_id) {
             if self.in_progress.len() >= self.max_entries {
-                // bounded: drop oldest entry by created time (no tracking beyond this)
-                let oldest = self
+                if let Some(oldest) = self
                     .in_progress
                     .iter()
                     .min_by_key(|(_, s)| s.created_ms)
-                    .map(|(k, _)| *k);
-                if let Some(k) = oldest {
-                    self.in_progress.remove(&k);
+                    .map(|(k, _)| *k)
+                {
+                    self.remove_group(&oldest);
                 }
             }
             let mut chunks: Vec<Option<Vec<u8>>> = Vec::new();
@@ -141,54 +165,73 @@ impl Reassembler {
                     total,
                     chunks,
                     created_ms: now_ms,
+                    byte_len: 0,
                 },
             );
         }
-        // lookup again (must exist)
+
+        let group_bytes = self
+            .in_progress
+            .get(&msg_id)
+            .map(|s| s.byte_len.saturating_add(chunk.len()))
+            .unwrap_or(usize::MAX);
+        if group_bytes > MAX_REASSEMBLY_BUFFER {
+            self.remove_group(&msg_id);
+            return Err(ProtocolError::PayloadTooLarge(
+                group_bytes,
+                MAX_REASSEMBLY_BUFFER,
+            ));
+        }
+        if self.buffered_bytes.saturating_add(chunk.len()) > self.max_total_bytes {
+            self.remove_group(&msg_id);
+            return Err(ProtocolError::PayloadTooLarge(
+                self.buffered_bytes.saturating_add(chunk.len()),
+                self.max_total_bytes,
+            ));
+        }
+
         let state = self
             .in_progress
             .get_mut(&msg_id)
             .ok_or(ProtocolError::Malformed("reassembly missing state"))?;
-        if state.total != total {
-            return Err(ProtocolError::Malformed("inconsistent fragment totals"));
-        }
-        if state.chunks[index as usize].is_some() {
-            // duplicate fragment: idempotent, not a new message
-            return Ok(None);
-        }
+        state.byte_len = group_bytes;
+        self.buffered_bytes = self.buffered_bytes.saturating_add(chunk.len());
         state.chunks[index as usize] = Some(chunk);
 
         let complete = state.chunks.iter().all(|c| c.is_some());
         if !complete {
             return Ok(None);
         }
-        // bound total size
-        let total_len: usize = state.chunks.iter().map(|c| c.as_ref().unwrap().len()).sum();
-        if total_len > MAX_REASSEMBLY_BUFFER {
-            self.in_progress.remove(&msg_id);
-            return Err(ProtocolError::PayloadTooLarge(
-                total_len,
-                MAX_REASSEMBLY_BUFFER,
-            ));
-        }
+        let total_len = state.byte_len;
         let mut full = Vec::with_capacity(total_len);
         for c in state.chunks.iter_mut() {
             if let Some(chunk) = c.take() {
                 full.extend_from_slice(&chunk);
             }
         }
-        self.in_progress.remove(&msg_id);
+        self.remove_group(&msg_id);
         Ok(Some(full))
     }
 
     /// Drop stale partial assemblies (older than ttl_ms).
     pub fn evict_stale(&mut self, now_ms: u64, ttl_ms: u64) {
-        self.in_progress
-            .retain(|_, s| now_ms.saturating_sub(s.created_ms) <= ttl_ms);
+        let stale: Vec<[u8; 16]> = self
+            .in_progress
+            .iter()
+            .filter(|(_, s)| now_ms.saturating_sub(s.created_ms) > ttl_ms)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in stale {
+            self.remove_group(&k);
+        }
     }
 
     pub fn pending_count(&self) -> usize {
         self.in_progress.len()
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
     }
 }
 
