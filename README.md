@@ -125,7 +125,7 @@ See `docs/protocol.md`. TL;DR:
 | UDP | Working, tested on 127.0.0.1 and two OS processes |
 | Serial (radio/SDR, underwater acoustic, satellite) | Framing, partial-read buffering, and noise resync tested against FakeModem; real port support compiles under `--features serial`; **physical hardware NOT tested** |
 
-Real serial ports are enabled by `cargo build --release -p telegnosis-cli --features serial` (uses `serialport` without `libudev`). See `docs/hardware.md`.
+Real serial ports are enabled by `cargo build --release -p telegnosis-cli --features serial` (uses `serialport` without `libudev`, restores `O_NONBLOCK` with bounded write deadlines). Config validation requires `max_frame_size` in `256..=4096` and `mtu` in `256..=65507` so envelopes, ACKs (203B), and fragmentation always fit. See `docs/hardware.md`.
 
 ## Scope and limitations
 
@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (98 tests, all passing with default and `--all-features`):
+Test coverage (106 tests on default features, 108 with `--all-features`; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 27 tests (22 earlier protocol/adversarial/fuzz tests plus envelope-bound AEAD roundtrip/transplant rejection, sender rebind, 32-bit readout count overflow, canonical schema rules, per-owner reassembly quota)
-- Transport (`telegnosis-transport`): 13 tests (loopback, lossy, UDP, serial FakeModem framing, partial reads, noise resync, preemptible noise stream under tokio timeout, BrokenPipe closed mapping)
-- Node (`telegnosis-node`): 28 integration tests (18 earlier node/adversarial tests plus forged/broadcast/status-1 ACK rejection, 16-thread concurrent outbox cap, early-ACK non-resurrection, claim-lease double-pick prevention, session_id reuse isolation, monotonic `send_ack` seq, state.json 0600/dir 0700 and `/dev/zero` symlink rejection, expiry horizon and loaded-state normalization, per-owner fragment flood isolation)
-- AI adapters (`telegnosis-ai`): 9 tests (disabled, mock, bad program, heavy stderr, linger timeout, partial-output timeout, 200 KB line, silent-child deadline, process-group grandchild kill without thread/orphan leaks)
-- CLI (`telegnosis-cli`): 9 integration tests (7 earlier tests plus tampered/forged inbox lookup filtering, ARQ retry non-starvation under UDP packet floods)
+- Protocol (`telegnosis-protocol`): 28 tests (26 prior tests plus encrypt/decrypt flag and oversized struct payload guards)
+- Transport (`telegnosis-transport`): 13 default tests (loopback, lossy, UDP, serial FakeModem framing/resync/preemption/BrokenPipe) + 2 real PTY tests under `--features serial` (total 15 with `--all-features`: bounded nonblocking write on stalled PTY, master hangup -> Closed)
+- Node (`telegnosis-node`): 32 integration tests (28 prior tests plus duplicate re-ACK ingest outcome and compatibility wrapper, outer horizon/encrypted flag rejection, per-entry `max_attempts` isolation across handles, stale temp sweep and trimmed hex secret import)
+- AI adapters (`telegnosis-ai`): 10 tests (disabled, mock, bad program, heavy stderr, linger timeout, partial-output timeout, 200 KB line, silent-child deadline, group grandchild kill, `setsid` escapee cannot hang adapter on thread-free nonblocking Unix I/O)
+- CLI (`telegnosis-cli`): 11 integration tests (9 prior tests plus listener re-ACKs duplicate retransmission with single inbox entry, serial examples validate and tiny MTU rejected)
 
 ## License
 

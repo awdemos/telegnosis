@@ -144,6 +144,7 @@ async fn concurrent_phase3_cannot_exceed_256_outbox_cap() {
             dest: dest_pk,
             claim_token: 0,
             claim_until_ms: 0,
+            max_attempts: 4,
         })
         .collect();
     let state_path = dir.path().join("state.json");
@@ -606,4 +607,151 @@ async fn single_attacker_owner_cannot_evict_victim_partial_group() {
         "victim group must survive attacker fragment flood"
     );
     assert_eq!(b.inbox.len(), 1);
+}
+
+#[test]
+fn ingest_outcome_distinguishes_duplicate_for_reak_and_handle_inbound_compat_kept() {
+    let db = tempfile::tempdir().unwrap();
+    let mut b = Node::create(db.path()).unwrap();
+    let sender = Identity::generate();
+    let wire = build_message(
+        MessageType::Text,
+        b"ack me twice".to_vec(),
+        &sender,
+        Some(b.identity().public),
+        telegnosis_protocol::FLAG_ACK_REQUESTED,
+        60_000,
+        1,
+        now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+
+    let first = b.ingest_inbound(&wire).unwrap();
+    assert!(matches!(
+        first,
+        telegnosis_node::IngestOutcome::Delivered(_)
+    ));
+    assert_eq!(b.inbox.len(), 1);
+
+    // Second identical frame -> ingest_inbound reports Duplicate with original wire (re-ACKable).
+    let second = b.ingest_inbound(&wire).unwrap();
+    match second {
+        telegnosis_node::IngestOutcome::Duplicate(w) => {
+            assert_eq!(w, wire);
+            let h = decode_envelope(&w).unwrap().header;
+            assert!(h.flags & telegnosis_protocol::FLAG_ACK_REQUESTED != 0);
+        }
+        other => panic!("expected Duplicate outcome, got {other:?}"),
+    }
+    assert_eq!(b.inbox.len(), 1, "duplicate not inserted into inbox");
+    assert_eq!(Node::open(db.path()).unwrap().inbox.len(), 1);
+
+    // Compatibility wrapper still returns Err(Duplicate) for callers expecting it.
+    assert!(matches!(
+        b.handle_inbound(&wire),
+        Err(NodeError::Protocol(
+            telegnosis_protocol::ProtocolError::Duplicate
+        ))
+    ));
+}
+
+#[test]
+fn outer_horizon_and_encrypted_flags_rejected_at_node_ingest() {
+    let db = tempfile::tempdir().unwrap();
+    let mut b = Node::create(db.path()).unwrap();
+    let sender = Identity::generate();
+
+    // Plaintext payload marked FLAG_ENCRYPTED must be rejected by plaintext-only node.
+    let flagged = build_message(
+        MessageType::Text,
+        b"plain but flagged encrypted".to_vec(),
+        &sender,
+        Some(b.identity().public),
+        telegnosis_protocol::FLAG_ENCRYPTED,
+        60_000,
+        1,
+        now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    assert!(b.handle_inbound(&flagged).is_err());
+    assert!(b.inbox.is_empty());
+
+    // Outer fragment with 10-day horizon rejected before buffering.
+    let mut fh = MessageHeader {
+        version: 1,
+        msg_type: MessageType::Text,
+        flags: FLAG_FRAGMENT,
+        msg_id: [1u8; 16],
+        session_id: [2u8; 8],
+        seq: 1,
+        sender: sender.public,
+        dest: b.identity().public,
+        created_ms: now_ms(),
+        expires_ms: now_ms() + 10 * 24 * 3600 * 1000,
+        payload_len: 6,
+    };
+    fh.msg_id[14..16].copy_from_slice(&0u16.to_le_bytes());
+    let p = telegnosis_protocol::serialize_fragment(0, 2, b"ab");
+    fh.payload_len = p.len() as u32;
+    let sig = sign_identity(&fh.encode_header_bytes(), &p, &sender);
+    let outer = encode_envelope(&fh, &p, sig);
+    assert!(
+        b.handle_inbound(&outer).is_err(),
+        "outer 10-day horizon rejected"
+    );
+}
+
+#[tokio::test]
+async fn per_entry_max_attempts_not_clobbered_by_other_handle_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = Node::create(tempfile::tempdir().unwrap().path()).unwrap();
+    let mut a = Node::create(dir.path()).unwrap();
+    a.max_attempts = 10;
+    a.base_backoff_ms = 0;
+    let (mut link, _q) = MemoryLink::new(512);
+    a.send_text(&mut link, &to_pk(&dest), "long budget")
+        .await
+        .unwrap();
+    drop(a);
+
+    // Handle B has small max_attempts = 2 and runs a retry; entry's own policy (10) must win.
+    let mut b_handle = Node::open(dir.path()).unwrap();
+    b_handle.max_attempts = 2;
+    b_handle.base_backoff_ms = 0;
+    b_handle
+        .retry_outbox(&mut MemoryLink::new(512).0)
+        .await
+        .unwrap();
+    drop(b_handle);
+
+    let reopened = Node::open(dir.path()).unwrap();
+    assert_eq!(reopened.outbox.len(), 1);
+    assert!(
+        !reopened.outbox[0].expired,
+        "other handle must not expire entry with higher policy"
+    );
+    assert_eq!(reopened.outbox[0].max_attempts, 10);
+}
+
+#[test]
+fn state_tmp_orphans_swept_under_lock_and_open_trims_hex_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut n = Node::create(dir.path()).unwrap();
+    let orphan = dir
+        .path()
+        .join(format!(".state.json.{}.999.tmp", std::process::id()));
+    std::fs::write(&orphan, b"orphan tmp bytes").unwrap();
+    n.upsert_peer([0x12; 32], None).unwrap();
+    assert!(
+        !orphan.exists(),
+        "orphan state tmp swept during locked transaction"
+    );
+
+    // Hex identity.secret with trailing newline is accepted by Node::open.
+    let hex_key = hex::encode(n.identity().secret);
+    std::fs::write(dir.path().join("identity.secret"), format!("{hex_key}\n")).unwrap();
+    let reopened = Node::open(dir.path()).expect("trimmed hex secret opens");
+    assert_eq!(reopened.identity().public, n.identity().public);
 }

@@ -614,6 +614,7 @@ fn outbox_fixture_entry(i: usize, dest: [u8; 32]) -> telegnosis_node::OutboxEntr
         dest,
         claim_token: 0,
         claim_until_ms: 0,
+        max_attempts: 4,
     }
 }
 

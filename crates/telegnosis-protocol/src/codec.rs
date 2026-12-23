@@ -25,6 +25,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// SENDER(32) DEST(32) CREATED_MS(8) EXPIRES_MS(8) PAYLOAD_LEN(4) PAYLOAD SIGNATURE(64) CRC32(4)
 pub fn encode_envelope(header: &MessageHeader, payload: &[u8], signature: [u8; 64]) -> Vec<u8> {
     debug_assert!(payload.len() <= MAX_PAYLOAD_LEN);
+    debug_assert_eq!(header.payload_len as usize, payload.len());
     let mut out = Vec::with_capacity(HEADER_LEN + payload.len() + SIGNATURE_LEN + CRC_LEN);
     out.extend_from_slice(&header.encode_header_bytes());
     out.extend_from_slice(payload);
