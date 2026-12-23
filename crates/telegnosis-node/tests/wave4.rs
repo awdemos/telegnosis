@@ -229,7 +229,7 @@ async fn ack_token_bucket_duplicate_cooldown_and_seq_block_reservation() {
 
     let d3 = tempfile::tempdir().unwrap();
     let mut n3 = Node::create(d3.path()).unwrap();
-    n3.ack_rate_per_minute = 100_000;
+    n3.ack_rate_per_minute = 10_000_000;
     n3.ack_burst = 200;
     let (mut l3, q3) = MemLink::new(512);
     for i in 0..70u8 {
@@ -385,7 +385,32 @@ fn concurrent_create_locks_and_never_mismatches_public_and_refuses_state_wipe() 
             "round {round}: identity.public matches installed secret"
         );
 
-        // Now simulate lost secret and verify create refuses to wipe state.json.
+        // Empty (no user data) state after lost secret is safely self-healed.
+        std::fs::remove_file(dir.join("identity.secret")).unwrap();
+        assert!(
+            Node::create(&dir).is_ok(),
+            "empty default leftover state self-heals"
+        );
+
+        // Once non-empty user data exists, deleting secret then create must refuse and preserve state.
+        let n_empty = Node::open(&dir).unwrap();
+        let sender = Identity::generate();
+        let msg = build_message(
+            MessageType::Text,
+            b"user data".to_vec(),
+            &sender,
+            Some(n_empty.identity().public),
+            0,
+            60_000,
+            1,
+            now_ms(),
+        )
+        .unwrap()
+        .to_wire_bytes();
+        drop(n_empty);
+        let mut n_open = Node::open(&dir).unwrap();
+        n_open.handle_inbound(&msg).unwrap();
+        drop(n_open);
         std::fs::remove_file(dir.join("identity.secret")).unwrap();
         let before_state = std::fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(matches!(
@@ -395,7 +420,7 @@ fn concurrent_create_locks_and_never_mismatches_public_and_refuses_state_wipe() 
         assert_eq!(
             std::fs::read_to_string(dir.join("state.json")).unwrap(),
             before_state,
-            "state.json not wiped"
+            "non-empty user state.json never wiped"
         );
     }
 }

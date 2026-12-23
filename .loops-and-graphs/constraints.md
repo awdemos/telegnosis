@@ -125,3 +125,31 @@ This file records accepted constraints from adversarial review waves so later sp
 - CONSTRAINT: CLI uses non-panicking `tprintln!` (ignores BrokenPipe write errors) and coalesces `(rejected ...)` logs to at most ~2 summaries/sec. One-shot `send-text`/`send-seed` over UDP binds `local_ip:0` ephemeral local port so they work while `listen` holds config `local` port (running listener receives ACKs into shared state). `init`/`keys-generate` only use `default_config()` when no config source exists and run `validated()` on loaded configs. Config validation rejects empty `dir`/`port`/`program` and UDP local/peer port 0. `outbox list`/`outbox-list` CLI commands list pending outbox entries. `SerialTransport::recv` rejects `SerialIo::read` overreported counts with `TransportError::Io` instead of panicking.
   EVIDENCE: CLI tests `init_strict_config_errors_and_clean_default_fallback`, `send_text_while_own_listener_holds_port_and_acks_clear_shared_outbox`, `closed_stdout_pipe_and_unread_pipe_flood_do_not_crash_or_wedge_listener`, `outbox_list_and_strict_empty_config_values`, transport test `serial_io_overreported_count_returns_error_not_panic`.
   SCOPE: `telegnosis-cli`, `telegnosis-transport/src/serial.rs`.
+
+- CONSTRAINT: `owned_claims` mutations happen AFTER `with_transaction` returns Ok (never inside closures), so failed persist rollbacks never lose track of leased tokens on disk; unprocessed tokens only removed after Phase 3 Ok. `with_transaction` uses fair blocking `File::lock()` (kernel-queued flock) while `Drop` claim release uses short 200ms jittered `try_lock` timeout (`with_transaction_timeout`).
+  EVIDENCE: `owned_claims_intact_on_phase3_persist_failure_then_released`, `aborted_retry_task_drop_releases_claims_for_immediate_restart`.
+  SCOPE: `telegnosis-node` transaction/claim/lock helpers.
+
+- CONSTRAINT: `Node::create` installs `identity.secret` FIRST via atomic hard-link after verifying empty/default partial leftovers under lock; writes public/state after secret and rolls back ONLY files this call created on error. Partial pre-existing files without secret are self-healed ONLY when `provably_empty_state` (all state vectors empty and seq==0); non-empty user state returns `StateAlreadyExists`. `write_secret_0600` always removes its unique temp file on exit; `sweep_secret_tmp_files` runs under `node.lock` in `with_transaction` and `Node::create` removing all secret tmp orphans immediately.
+  EVIDENCE: `create_partial_default_self_heal_and_nonempty_protection_and_secret_tmp_sweep`, `concurrent_create_locks_and_never_mismatches_public_and_refuses_state_wipe`.
+  SCOPE: `telegnosis-node` create/persistence helpers.
+
+- CONSTRAINT: `seq` block allocator uses `seq_remaining` counter (no `seq_next < seq_end` wrap comparison) and never double-increments `self.seq` per message (`persisted seq` equals block high-water).
+  EVIDENCE: `seq_block_high_water_not_double_incremented_and_remaining_wrap_safe`, prior 6,000 concurrent and 29,554 cross-SIGKILL seq fuzz invariants held.
+  SCOPE: `telegnosis-node` `alloc_seq_local`.
+
+- CONSTRAINT: CLI `TransmissionCfg` `ack_rate_per_minute: Option<u32>` and `ack_burst: Option<u32>` (None -> derived from `rate_limit_per_minute`: rate `max(90, 2*R)`, burst `max(8, R/6)` so allowed sender rates do not starve initial ACKs; `Some(0)` on rate disables ACKs). Manual `TransmissionCfg::default()` matches serde defaults.
+  EVIDENCE: Wave 5 review coupling tests; config validation on `Some` ranges.
+  SCOPE: `telegnosis-cli` config and `cmd_listen`.
+
+- CONSTRAINT: `print_message` and AI draft output sanitize terminal control/bidi characters via `sanitize_terminal` (`char::escape_default()` for Cc and bidi marks), preserving raw inbox envelope bytes. AI inbound `text` populated for `Text`, `AiRequest`, `AiResponse`; `docs/ai-stdio.md` documents exact `op`/`msg_id`/`type`/`sender`/`text`/`has_seed`/`has_readout` and `decision` (`reply_draft`, etc.) contract.
+  EVIDENCE: `terminal_escape_and_control_chars_escaped_on_stdout`, `ai_stdio_contract_and_airequest_text_forwarded_to_script`.
+  SCOPE: `telegnosis-cli` display/AI forwarding, `docs/ai-stdio.md`.
+
+- CONSTRAINT: `validate_received` checks `created_ms < expires_ms`, rejects combined `FLAG_ENCRYPTED|FLAG_FRAGMENT`, runs `validate_payload_schema` for plain non-fragment non-encrypted envelopes BEFORE `guard.check(scoped_msg_key(sender, msg_id))` (scoped guard keys; no mutation on rejected schema). `ingest_inbound` checks outer `msg_type` and `session_id` match inner after reassembly while allowing relay-signed outer senders.
+  EVIDENCE: `wave5_validate_received_created_schema_and_scoped_replay`, `outer_inner_fragment_type_and_session_mismatch_rejected`.
+  SCOPE: `telegnosis-protocol` `validate_received`, `telegnosis-node` `ingest_inbound`.
+
+- CONSTRAINT: `UdpTransport` receive buffer is `mtu + 1` and drops oversize datagrams inside `recv` loop (never truncating trailing bytes into a valid prefix and never returning Err that would kill `--once`). `SerialTransport` bounds plausible length prefixes and outbound frames by `min(mtu, MAX_SERIAL_FRAME)` (bogus 60,000 prefix on 256 MTU cannot swallow later valid frames). `send-seed` `seed` arg has `allow_hyphen_values = true`. `cmd_listen` exits non-zero on link closure (`Ok(None)` or `TransportError::Closed`) and exits 0 on Ctrl-C SIGINT. Tests using `posix_openpt` pass `O_CLOEXEC` so spawned child listeners do not hold master open.
+  EVIDENCE: `appending_tail_to_mtu_sized_signed_envelope_never_accepted`, `oversize_datagram_dropped_not_truncated_into_valid_prefix`, `plausible_oversize_mtu_length_prefix_cannot_swallow_valid_frames`, `send_seed_negative_compact_without_double_dash`, `ctrl_c_listener_exits_zero`, `serial_hangup_link_closed_exits_nonzero`.
+  SCOPE: `telegnosis-transport` UDP/serial, `telegnosis-cli`.

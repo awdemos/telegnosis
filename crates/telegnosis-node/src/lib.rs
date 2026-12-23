@@ -50,11 +50,10 @@ const CLAIM_LEASE_MS: u64 = 120_000;
 const MAX_RETRY_BATCH_ENTRIES: usize = 4;
 const MAX_RETRY_BATCH_FRAMES: usize = 64;
 const MAX_STATE_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const LOCK_TIMEOUT_MS: u64 = 10_000;
 const SEQ_BLOCK_SIZE: u32 = 64;
 const REACK_COOLDOWN_MS: u64 = 500;
 const DEFAULT_ACK_RATE_PER_MINUTE: u32 = 90;
-const DEFAULT_ACK_BURST: u32 = 4;
+const DEFAULT_ACK_BURST: u32 = 8;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CLAIM_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +266,7 @@ pub struct Node {
     pub outbox: Vec<OutboxEntry>,
     seq: u32,
     seq_next: u32,
-    seq_end: u32,
+    seq_remaining: u32,
     replay: ReplayGuard,
     sent_ids: Vec<String>,
     sent_dests: Vec<(String, [u8; 32])>,
@@ -308,35 +307,61 @@ impl Node {
         }
         #[cfg(not(unix))]
         fs::create_dir_all(&dir)?;
-        cleanup_aged_secret_tmps(&dir);
-
         // Hold exclusive node.lock for the whole creation so concurrent `init` runs
         // serialize and a loser never overwrites winner's public/state files.
-        let lock_file = open_and_lock_exclusive(&dir, LOCK_TIMEOUT_MS)?;
+        let lock_file = open_and_lock_exclusive(&dir, 0)?;
         let outcome = (|| -> Result<Self, NodeError> {
             let secret_path = dir.join("identity.secret");
             if secret_path.exists() || fs::symlink_metadata(&secret_path).is_ok() {
                 return Err(NodeError::IdentityExists(secret_path));
             }
-            for name in ["identity.public", "state.json"] {
-                let p = dir.join(name);
-                if p.exists() || fs::symlink_metadata(&p).is_ok() {
+            sweep_state_tmp_files(&dir);
+            sweep_secret_tmp_files(&dir);
+            let state_p = dir.join("state.json");
+            let public_p = dir.join("identity.public");
+            let pub_exists = public_p.exists() || fs::symlink_metadata(&public_p).is_ok();
+            let state_exists = state_p.exists() || fs::symlink_metadata(&state_p).is_ok();
+            if pub_exists || state_exists {
+                // Self-heal leftover partial create ONLY when no secret exists (checked above)
+                // and state.json is missing or provably default-empty. Never wipe user data.
+                let state_empty = !state_p.exists() || provably_empty_state(&state_p);
+                if !state_empty {
+                    let p = if pub_exists {
+                        public_p.clone()
+                    } else {
+                        state_p.clone()
+                    };
                     return Err(NodeError::StateAlreadyExists(p));
                 }
+                let _ = fs::remove_file(&public_p);
+                let _ = fs::remove_file(&state_p);
+                fsync_parent(&dir);
             }
             let identity = Identity::generate();
-            write_atomic(
-                &dir.join("identity.public"),
-                format!("{}\n", hex::encode(identity.public)).as_bytes(),
-            )?;
             let state = PersistedState::default();
-            write_state_file(&dir, &state)?;
+            // Install secret FIRST: after it exists, Node::open always works (defaults state.json).
             match write_secret_0600(&secret_path, &identity.secret) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Err(NodeError::IdentityExists(secret_path));
                 }
                 Err(e) => return Err(NodeError::Io(e)),
+            }
+            let rest = (|| -> Result<(), NodeError> {
+                write_atomic(
+                    &public_p,
+                    format!("{}\n", hex::encode(identity.public)).as_bytes(),
+                )?;
+                write_state_file(&dir, &state)?;
+                Ok(())
+            })();
+            if let Err(e) = rest {
+                // Clean up only files this call created so a failed create never bricks retries.
+                let _ = fs::remove_file(&secret_path);
+                let _ = fs::remove_file(&public_p);
+                let _ = fs::remove_file(&state_p);
+                fsync_parent(&dir);
+                return Err(e);
             }
             Ok(Self::from_parts(dir.clone(), identity, state))
         })();
@@ -404,7 +429,7 @@ impl Node {
             outbox: Vec::new(),
             seq: 0,
             seq_next: 0,
-            seq_end: 0,
+            seq_remaining: 0,
             replay: ReplayGuard::new(REPLAY_CAPACITY),
             sent_ids: Vec::new(),
             sent_dests: Vec::new(),
@@ -419,7 +444,7 @@ impl Node {
         };
         node.apply_persisted(state);
         node.seq_next = node.seq;
-        node.seq_end = node.seq;
+        node.seq_remaining = 0;
         node
     }
 
@@ -531,8 +556,17 @@ impl Node {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(R, bool), NodeError>,
     ) -> Result<R, NodeError> {
-        let lock_file = open_and_lock_exclusive(&self.dir, LOCK_TIMEOUT_MS)?;
+        self.with_transaction_timeout(0, f)
+    }
+
+    fn with_transaction_timeout<R>(
+        &mut self,
+        lock_timeout_ms: u64,
+        f: impl FnOnce(&mut Self) -> Result<(R, bool), NodeError>,
+    ) -> Result<R, NodeError> {
+        let lock_file = open_and_lock_exclusive(&self.dir, lock_timeout_ms)?;
         sweep_state_tmp_files(&self.dir);
+        sweep_secret_tmp_files(&self.dir);
         let outcome = (|| {
             let state_path = self.dir.join("state.json");
             let raw_before = if state_path.exists() {
@@ -644,16 +678,17 @@ impl Node {
     }
 
     fn alloc_seq_local(&mut self) -> (u32, bool) {
-        if self.seq_next < self.seq_end {
+        if self.seq_remaining > 0 {
             let s = self.seq_next;
             self.seq_next = self.seq_next.wrapping_add(1);
+            self.seq_remaining -= 1;
             (s, false)
         } else {
-            // Reserve a 64-wide block from persisted disk high-water (`self.seq`).
+            let block = SEQ_BLOCK_SIZE.min(u32::MAX.wrapping_sub(self.seq).max(1));
             let start = self.seq;
-            self.seq = self.seq.wrapping_add(SEQ_BLOCK_SIZE);
+            self.seq = self.seq.wrapping_add(block);
             self.seq_next = start.wrapping_add(1);
-            self.seq_end = self.seq;
+            self.seq_remaining = block.saturating_sub(1);
             (start, true)
         }
     }
@@ -767,7 +802,6 @@ impl Node {
                 });
             }
 
-            node.seq = node.seq.wrapping_add(1);
             node.send_times
                 .retain(|t| *t <= now && now - *t < RATE_WINDOW_MS);
             node.send_times.push(now);
@@ -894,10 +928,14 @@ impl Node {
     /// Best-effort release of outbox claim tokens owned by this handle (used by Drop
     /// and graceful listener shutdown on SIGINT so restarts never wait out leases).
     pub fn release_owned_claims(&mut self) -> Result<(), NodeError> {
+        self.release_owned_claims_with_timeout(5_000)
+    }
+
+    fn release_owned_claims_with_timeout(&mut self, lock_timeout_ms: u64) -> Result<(), NodeError> {
         if self.owned_claims.is_empty() {
             return Ok(());
         }
-        let res = self.with_transaction(|node| {
+        let res = self.with_transaction_timeout(lock_timeout_ms, |node| {
             let mut changed = false;
             let owned = node.owned_claims.clone();
             for e in &mut node.outbox {
@@ -989,12 +1027,13 @@ impl Node {
                 e.claim_until_ms = now.saturating_add(CLAIM_LEASE_MS);
                 due.push((e.msg_id_hex.clone(), token, e.frames.clone()));
             }
-            for (_, token, _) in &due {
-                node.owned_claims.push(*token);
-            }
             let persist = !due.is_empty();
             Ok((due, persist))
         })?;
+
+        for (_, token, _) in &batch {
+            self.owned_claims.push(*token);
+        }
 
         if batch.is_empty() {
             return Ok(0);
@@ -1046,11 +1085,11 @@ impl Node {
                     changed = true;
                 }
             }
-            let batch_tokens: Vec<u64> = batch.iter().map(|(_, t, _)| *t).collect();
-            node.owned_claims.retain(|t| !batch_tokens.contains(t));
             Ok(((), changed))
         })?;
 
+        let batch_tokens: Vec<u64> = batch.iter().map(|(_, t, _)| *t).collect();
+        self.owned_claims.retain(|t| !batch_tokens.contains(t));
         Ok(delivered_frames)
     }
 
@@ -1102,6 +1141,12 @@ impl Node {
                     let (ih, ip) = validate_received(&wire, now, None)?;
                     if !ih.is_broadcast() && ih.dest != self.identity.public {
                         return Err(NodeError::UnauthorizedRecipient);
+                    }
+                    if header.msg_type != ih.msg_type || header.session_id != ih.session_id {
+                        return Err(ProtocolError::Malformed(
+                            "outer fragment msg_type/session_id mismatch with inner envelope",
+                        )
+                        .into());
                     }
                     (wire, ih, ip)
                 }
@@ -1199,7 +1244,7 @@ impl Node {
 impl Drop for Node {
     fn drop(&mut self) {
         if !self.owned_claims.is_empty() {
-            let _ = self.release_owned_claims();
+            let _ = self.release_owned_claims_with_timeout(200);
         }
     }
 }
@@ -1299,6 +1344,11 @@ fn open_and_lock_exclusive(dir: &Path, timeout_ms: u64) -> std::io::Result<File>
         opts.custom_flags(libc::O_NONBLOCK);
     }
     let file = opts.open(dir.join("node.lock"))?;
+    if timeout_ms == 0 {
+        // Fair kernel-queued blocking lock (flock) avoids try_lock sleep starvation.
+        file.lock()?;
+        return Ok(file);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
         match file.try_lock() {
@@ -1310,7 +1360,9 @@ fn open_and_lock_exclusive(dir: &Path, timeout_ms: u64) -> std::io::Result<File>
                         format!("timed out after {timeout_ms}ms waiting for node.lock"),
                     ));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                // Small jittered sleep desynchronizes concurrent try_lock waiters.
+                let jitter_ms = 2 + (TMP_COUNTER.fetch_add(1, Ordering::Relaxed) % 8);
+                std::thread::sleep(std::time::Duration::from_millis(jitter_ms));
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
@@ -1404,9 +1456,9 @@ fn write_secret_0600(path: &Path, secret: &[u8; 32]) -> std::io::Result<()> {
         fsync_parent(path);
         Ok(())
     })();
-    // Once hard_link succeeded, tmp cleanup is best-effort (sweep cleans stragglers).
+    // Always remove our unique temp file (only unlinked after successful hard_link); clean up on error too.
+    let _ = fs::remove_file(&tmp);
     if write_res.is_ok() {
-        let _ = fs::remove_file(&tmp);
         fsync_parent(path);
     }
     write_res
@@ -1452,31 +1504,37 @@ fn sweep_state_tmp_files(dir: &Path) {
     }
 }
 
-/// Remove secret temp files older than 1 hour (never touches an active create).
-fn cleanup_aged_secret_tmps(dir: &Path) {
-    // Never delete candidate secret copies if the primary identity.secret is missing.
-    if !dir.join("identity.secret").exists() {
-        return;
-    }
-    let now = std::time::SystemTime::now();
+/// Remove all `.identity.secret.*.tmp` entries. Only called while holding `node.lock`
+/// (all secret temp writers hold that lock), so no active writer temp is touched.
+fn sweep_secret_tmp_files(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for e in entries.flatten() {
             let name = e.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(".identity.secret.") && name.ends_with(".tmp") {
-                let old = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| now.duration_since(t).ok())
-                    .map(|age| age.as_secs() > 3_600)
-                    .unwrap_or(false);
-                if old {
-                    let _ = fs::remove_file(e.path());
-                }
+                let _ = fs::remove_file(e.path());
             }
         }
     }
+}
+
+/// True only when state.json parses and contains no user data (empty default state from a
+/// create that was interrupted before finishing, never real inbox/outbox/replay state).
+fn provably_empty_state(path: &Path) -> bool {
+    let Ok(bytes) = read_bounded(path, MAX_STATE_FILE_BYTES) else {
+        return false;
+    };
+    let Ok(st) = serde_json::from_slice::<PersistedState>(&bytes) else {
+        return false;
+    };
+    st.seq == 0
+        && st.peers.is_empty()
+        && st.inbox.is_empty()
+        && st.outbox.is_empty()
+        && st.seen_ids.is_empty()
+        && st.sent_ids.is_empty()
+        && st.sent_dests.is_empty()
+        && st.send_times.is_empty()
 }
 
 fn serialize_frames<S: serde::Serializer>(frames: &[Vec<u8>], s: S) -> Result<S::Ok, S::Error> {

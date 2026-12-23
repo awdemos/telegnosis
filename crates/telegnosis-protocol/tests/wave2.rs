@@ -279,3 +279,76 @@ fn wave4_scoped_key_ack_status_and_reassembler_tie_order() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn wave5_validate_received_created_schema_and_scoped_replay() {
+    let alice = Identity::generate();
+    let eve = Identity::generate();
+    let now = now_ms();
+
+    // 1. created_ms >= expires_ms rejected.
+    let bad_hdr = MessageHeader {
+        version: 1,
+        msg_type: MessageType::Text,
+        flags: 0,
+        msg_id: [1u8; 16],
+        session_id: [0u8; 8],
+        seq: 1,
+        sender: alice.public,
+        dest: [0u8; 32],
+        created_ms: now + 3_600_000,
+        expires_ms: now + 60_000,
+        payload_len: 2,
+    };
+    let p = b"hi";
+    let sig = sign_identity(&bad_hdr.encode_header_bytes(), p, &alice);
+    let wire = encode_envelope(&bad_hdr, p, sig);
+    assert!(validate_received(&wire, now, None).is_err());
+
+    // 2. Malformed Beacon rejected BEFORE inserting into ReplayGuard.
+    let bad_beacon = build_message(
+        MessageType::Beacon,
+        b"short".to_vec(),
+        &alice,
+        None,
+        0,
+        60_000,
+        2,
+        now,
+    )
+    .unwrap()
+    .to_wire_bytes();
+    let mut guard = telegnosis_protocol::ReplayGuard::new(16);
+    assert!(validate_received(&bad_beacon, now, Some(&mut guard)).is_err());
+    assert!(
+        guard.is_empty(),
+        "replay guard not mutated by rejected schema"
+    );
+
+    // 3. Cross-sender same msg_id with ReplayGuard in validate_received must NOT shadow victim.
+    let shared_mid = [0x77u8; 16];
+    let mk_with_id = |id: &Identity, text: &str| {
+        let mut h = MessageHeader {
+            version: 1,
+            msg_type: MessageType::Text,
+            flags: 0,
+            msg_id: shared_mid,
+            session_id: [0u8; 8],
+            seq: 1,
+            sender: id.public,
+            dest: [0u8; 32],
+            created_ms: now,
+            expires_ms: now + 60_000,
+            payload_len: text.len() as u32,
+        };
+        let pl = text.as_bytes();
+        h.payload_len = pl.len() as u32;
+        let s = sign_identity(&h.encode_header_bytes(), pl, id);
+        encode_envelope(&h, pl, s)
+    };
+    assert!(validate_received(&mk_with_id(&eve, "eve msg"), now, Some(&mut guard)).is_ok());
+    assert!(
+        validate_received(&mk_with_id(&alice, "alice genuine"), now, Some(&mut guard)).is_ok(),
+        "victim message not shadowed by cross-sender msg_id"
+    );
+}

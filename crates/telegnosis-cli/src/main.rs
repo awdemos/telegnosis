@@ -65,8 +65,10 @@ pub struct TransmissionCfg {
     pub max_frame_size: usize,
     #[serde(default)]
     pub duty_cycle_pct: u32,
-    #[serde(default = "default_ack_rate")]
-    pub ack_rate_per_minute: u32,
+    #[serde(default)]
+    pub ack_rate_per_minute: Option<u32>,
+    #[serde(default)]
+    pub ack_burst: Option<u32>,
 }
 impl Default for TransmissionCfg {
     fn default() -> Self {
@@ -75,7 +77,8 @@ impl Default for TransmissionCfg {
             rate_limit_per_minute: default_rate_limit(),
             max_frame_size: default_max_frame(),
             duty_cycle_pct: 0,
-            ack_rate_per_minute: default_ack_rate(),
+            ack_rate_per_minute: None,
+            ack_burst: None,
         }
     }
 }
@@ -84,9 +87,6 @@ fn default_rate_limit() -> u32 {
 }
 fn default_max_frame() -> usize {
     256
-}
-fn default_ack_rate() -> u32 {
-    90
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -181,8 +181,15 @@ impl Config {
         if self.transmission.duty_cycle_pct > 100 {
             errs.push("transmission.duty_cycle_pct must be 0..=100".into());
         }
-        if self.transmission.ack_rate_per_minute > 100_000 {
-            errs.push("transmission.ack_rate_per_minute must be <= 100000".into());
+        if self
+            .transmission
+            .ack_rate_per_minute
+            .is_some_and(|v| v > 1_000_000)
+        {
+            errs.push("transmission.ack_rate_per_minute must be <= 1000000 when set".into());
+        }
+        if self.transmission.ack_burst.is_some_and(|v| v > 100_000) {
+            errs.push("transmission.ack_burst must be <= 100000 when set".into());
         }
         if let Some(d) = &self.dir {
             if d.trim().is_empty() {
@@ -344,6 +351,7 @@ enum Commands {
         to: String,
         #[arg(long, default_value = "loopback")]
         transport: String,
+        #[arg(allow_hyphen_values = true)]
         seed: String,
         #[arg(long, default_value = "rule-of-thirds")]
         sampler: String,
@@ -882,7 +890,14 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.transport_label = transport_name.to_string();
-    node.ack_rate_per_minute = cfg.transmission.ack_rate_per_minute;
+    node.ack_rate_per_minute = cfg
+        .transmission
+        .ack_rate_per_minute
+        .unwrap_or_else(|| 90u32.max(cfg.transmission.rate_limit_per_minute.saturating_mul(2)));
+    node.ack_burst = cfg
+        .transmission
+        .ack_burst
+        .unwrap_or_else(|| 4u32.max(cfg.transmission.rate_limit_per_minute / 6).max(8));
 
     // AI adapter (disabled by default).
     let mut ai: Option<telegnosis_ai::StdioAiAdapter> = None;
@@ -905,6 +920,7 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     );
     let mut err_backoff_ms: u64 = 50;
     let mut last_retry = tokio::time::Instant::now();
+    let mut link_closed_exit = false;
     let mut rejected_count: u64 = 0;
     let mut last_reject_log: Option<std::time::Instant> = None;
     let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
@@ -946,10 +962,12 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
             }
             Ok(None) => {
                 tprintln!("(link closed)");
+                link_closed_exit = true;
                 break;
             }
             Err(telegnosis_transport::TransportError::Closed) => {
                 tprintln!("(link closed)");
+                link_closed_exit = true;
                 break;
             }
             Err(e) => {
@@ -1002,10 +1020,12 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
                     msg_id_hex: hex::encode(header.msg_id),
                     msg_type: header.msg_type.to_u8(),
                     sender_fingerprint_hex: sender_fp,
-                    text: if header.msg_type == MessageType::Text {
-                        parse_text(&payload).ok()
-                    } else {
-                        None
+                    text: match header.msg_type {
+                        MessageType::Text => parse_text(&payload).ok(),
+                        MessageType::AiRequest | MessageType::AiResponse => {
+                            parse_ai_payload(&payload).ok()
+                        }
+                        _ => None,
                     },
                     seed: if header.msg_type == MessageType::SeedAnnouncement {
                         parse_seed_announcement(&payload).ok().map(|ann| ann.seed)
@@ -1024,8 +1044,8 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
                         match decision.kind {
                             telegnosis_ai::AiDecisionKind::ReplyDraft => {
                                 tprintln!(
-                                    "AI (draft — NOT sent): {}",
-                                    decision.text.unwrap_or_default()
+                                    "AI (draft - NOT sent): {}",
+                                    sanitize_terminal(&decision.text.unwrap_or_default())
                                 );
                             }
                             telegnosis_ai::AiDecisionKind::ReconstructSeed => {
@@ -1052,6 +1072,9 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     }
     if let Err(e) = node.release_owned_claims() {
         tprintln!("(claim release error on exit: {e})");
+    }
+    if link_closed_exit {
+        return Err(anyhow::anyhow!("link closed"));
     }
     Ok(())
 }
@@ -1111,6 +1134,22 @@ fn decode_stored_envelope(bytes: &[u8]) -> Result<(telegnosis_protocol::MessageH
     }
 }
 
+fn sanitize_terminal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let bidi = matches!(
+            ch,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}'
+        );
+        if ch.is_control() || bidi {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn print_message(bytes: &[u8]) -> Result<()> {
     let (header, payload) = decode_stored_envelope(bytes)?;
     tprintln!("---");
@@ -1119,7 +1158,7 @@ fn print_message(bytes: &[u8]) -> Result<()> {
     tprintln!("msg_id:  {}", hex::encode(header.msg_id));
     tprintln!("created: {}", display_time(header.created_ms));
     match header.msg_type {
-        MessageType::Text => tprintln!("text:    {}", parse_text(&payload)?),
+        MessageType::Text => tprintln!("text:    {}", sanitize_terminal(&parse_text(&payload)?)),
         MessageType::SeedAnnouncement => {
             let ann = parse_seed_announcement(&payload)?;
             let seed = ann.seed;
@@ -1141,7 +1180,7 @@ fn print_message(bytes: &[u8]) -> Result<()> {
         }
         MessageType::Error => {
             let (code, body) = parse_error(&payload)?;
-            tprintln!("error:   code={} body={}", code, body);
+            tprintln!("error:   code={} body={}", code, sanitize_terminal(&body));
         }
         MessageType::Readout => {
             if let Ok(r) = parse_readout(&payload) {
@@ -1155,7 +1194,7 @@ fn print_message(bytes: &[u8]) -> Result<()> {
         }
         MessageType::AiRequest | MessageType::AiResponse => {
             if let Ok(text) = parse_ai_payload(&payload) {
-                tprintln!("ai:      {}", text);
+                tprintln!("ai:      {}", sanitize_terminal(&text));
             }
         }
     }

@@ -95,7 +95,7 @@ Create a small stdio program (e.g. a Python script) that:
 1. Accepts newline-delimited JSON inbound on stdin: one JSON object per message.
 2. Responds with one JSON object on stdout describing the decision.
 
-The AI **never** originates transmissions by itself. Drafts are printed for operator approval. Autonomous transmission requires `ai.allow_transmission = true` (default: false) — and even then, the protocol layer never lets the AI send without an explicit operator action.
+The AI **never** originates transmissions by itself. Only drafts/notices are printed for the operator; autonomous AI transmission is not implemented by the protocol or CLI. `ai.allow_transmission` is accepted in config (default false) for forward compatibility but does not enable AI sends.
 
 See `docs/ai-stdio.md` for the wire contract.
 
@@ -107,7 +107,15 @@ See `docs/ai-stdio.md` for the wire contract.
 
 ## Disconnecting gracefully
 
-- `telegnosis listen` prints `(link closed)` and exits cleanly when the transport returns `None`.
+- `telegnosis listen` prints `(link closed)` and exits with a NON-ZERO status when the link closes or reports `TransportError::Closed` (so supervisors distinguish an unplugged/failed link from an operator stop). Ctrl-C (`SIGINT`) releases claim leases and exits with status 0.
 - Errors during `recv` print and continue for non-`once` listeners; rejected inbound frames print `(rejected: ...)` and are not stored in the inbox.
 - Direct messages carry `FLAG_ACK_REQUESTED`. If the receiver already accepted a message and sees its ARQ retransmission (e.g. first ACK was lost), it re-sends an ACK without inserting a second inbox entry. Only non-broadcast `status = 0` ACKs signed by the original recipient clear outbox entries.
 - Outbox backoff is `base_backoff_ms * 2^min(attempts, 8)` (default base 1000 ms, 4 attempts maximum). After the last attempt an entry is marked `expired` and kept in `outbox` rather than silently dropped.
+## Automatic ACK budget (`transmission.ack_rate_per_minute` and `ack_burst`)
+
+By default `ack_rate_per_minute` and `ack_burst` are omitted (`null`) and derived
+from `transmission.rate_limit_per_minute` so ACKs keep up with configured sender
+rates: `ack_rate = max(90, 2 * rate_limit_per_minute)` and `ack_burst = max(8, rate_limit_per_minute / 6)`.
+Set `transmission.ack_rate_per_minute` or `transmission.ack_burst` explicitly to
+override (set `ack_rate_per_minute: 0` to disable automatic ACKs on this node).
+
