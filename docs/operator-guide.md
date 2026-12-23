@@ -23,27 +23,34 @@ telegnosis simulate-demo
 
 ## Two-terminal demo
 
-Terminal A (receive, loopback):
+`loopback` and `lossy` create an in-process pair; two separate CLI processes cannot talk over `loopback`. Use `udp` for a real two-process link.
+
+Copy `examples/udp-node-a.json` and `examples/udp-node-b.json` into an empty directory (they use `127.0.0.1:31000` and `127.0.0.1:31001` with separate state dirs `udp-node-a` and `udp-node-b`, and `allow_send: true` for local testing).
+
+Run `init` on both configs, then read node A's public key from `udp-node-a/identity.public`.
+
+Terminal A (receive over UDP):
 ```
-telegnosis listen --transport loopback
+telegnosis --config udp-node-a.json listen --transport udp --once
 ```
 
-Terminal B (send):
+Terminal B (send over UDP):
 ```
-telegnosis send-text --to <peer> --transport loopback "hello Telegnosis Link"
+telegnosis --config udp-node-b.json send-text --to <peer> --transport udp "hello Telegnosis Link"
 ```
 
-`<peer>` is either a 64-char hex public key or a known peer's 16-char fingerprint (as listed by `telegnosis peers-list`).
+`<peer>` is the recipient's 64-char hex public key, or a known peer's 16-char fingerprint once that peer has been learned from an inbound message (listed by `telegnosis peers list` or `peers-list`). On first contact with an unknown peer, use its full 64-char public key.
 
-In a real deployment this is two machines, two state directories, and a real transport. Loopback is for local development only.
+`telegnosis listen` without `--once` stays up until Ctrl-C and writes every accepted message to the persistent inbox. `--once` exits after the first complete reassembled message.
 
 ## Example configs
 
-- `examples/loopback.json` — in-process testing
-- `examples/lossy-sim.json` — noisy-link simulation (2% loss → 20% loss)
-- `examples/serial-radio.example.json` — radio/SDR over serial
-- `examples/serial-underwater.example.json` — underwater acoustic over serial
-- `examples/satellite-udp.json` — satellite terminal over UDP
+- `examples/loopback.json` — in-process testing (receive-only by default)
+- `examples/lossy-sim.json` — noisy-link simulation (`loss_pct` is a fraction in `0.0..=1.0`, so `0.2` is 20% loss; `allow_send: true` with 3 sends/min limit)
+- `examples/udp-node-a.json` / `examples/udp-node-b.json` — two-node localhost UDP pair (`allow_send: true`, for local demos)
+- `examples/serial-radio.example.json` — radio/SDR over serial (needs `--features serial`)
+- `examples/serial-underwater.example.json` — underwater acoustic over serial (needs `--features serial`)
+- `examples/satellite-udp.json` — satellite terminal over UDP (`allow_send: false` by default)
 
 Serial-based configs intentionally default to `allow_send = false`.
 
@@ -66,13 +73,20 @@ Expected: demo PASS with identical digests. Exit code 0.
 
 ## Sending messages
 
+All of these work with either `--config <path>` or a `telegnosis-link.config.json` in the working directory:
+
 ```
 telegnosis send-text --to <peer> --transport <name> "message"
 telegnosis send-seed --to <peer> --transport <name> <seed> [--sampler <name>] [--count <n>]
-telegnosis messages list
-telegnosis messages show <msg_id>
-telegnosis peers list
+telegnosis messages list          (alias: messages-list)
+telegnosis messages show <id>     (alias: messages-show)
+telegnosis peers list             (alias: peers-list)
+telegnosis seed generate          (alias: seed-generate)
+telegnosis seed inspect <seed>    (alias: seed-inspect)
+telegnosis seed synthesize <seed> (alias: seed-synthesize)
 ```
+
+`<name>` in `--transport` is a key inside the config's `"transports"` object (for example `"udp"` in `udp-node-a.json` or `"satellite"` in `satellite-udp.json`).
 
 ## AI integration
 
@@ -88,11 +102,11 @@ See `docs/ai-stdio.md` for the wire contract.
 ## Restarting safely
 
 1. Quit the first listener (`Ctrl-C`).
-2. Start a new listener on the same state directory — peers and seen-IDs are re-loaded.
-3. Outbox entries survive and will be re-attempted on the next send.
+2. Start a new listener on the same state directory: peers, inbox, outbox, rate-limit timestamps, and replay seen-IDs are reloaded from `state.json`.
+3. Outbox entries survive and are re-attempted on the next send (or explicit retry when their `next_retry_ms` is due).
 
 ## Disconnecting gracefully
 
 - `telegnosis listen` prints `(link closed)` and exits cleanly when the transport returns `None`.
-- Errors during `recv` print and continue for non-`once` listeners.
-- Outbox retries are exponential; failure does not crash the node.
+- Errors during `recv` print and continue for non-`once` listeners; rejected inbound frames print `(rejected: ...)` and are not stored in the inbox.
+- Outbox backoff is `base_backoff_ms * 2^min(attempts, 8)` (default base 1000 ms, 4 attempts maximum). After the last attempt an entry is marked `expired` and kept in `outbox` rather than silently dropped.

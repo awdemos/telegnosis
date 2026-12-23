@@ -248,8 +248,48 @@ enum Commands {
     MessagesShow {
         id: String,
     },
+    Seed {
+        #[command(subcommand)]
+        command: SeedSubcommands,
+    },
+    Peers {
+        #[command(subcommand)]
+        command: PeersSubcommands,
+    },
+    Messages {
+        #[command(subcommand)]
+        command: MessagesSubcommands,
+    },
     SelfTest,
     SimulateDemo,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum SeedSubcommands {
+    Generate,
+    Inspect {
+        #[arg(allow_hyphen_values = true)]
+        seed: String,
+    },
+    Synthesize {
+        #[arg(allow_hyphen_values = true)]
+        seed: String,
+        #[arg(long, default_value = "rule-of-thirds")]
+        sampler: String,
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum PeersSubcommands {
+    List,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum MessagesSubcommands {
+    List,
+    Show { id: String },
 }
 
 // ---------------- helpers ----------------
@@ -465,75 +505,133 @@ async fn open_transport(cfg: &Config, which: &str) -> Result<TransportKind> {
     })?;
     match t.kind.as_str() {
         "loopback" => {
-            let (a, _b) = loopback_pair("cli-local", "cli-peer");
-            Ok(TransportKind::Loopback(a))
+            // Keep the peer half alive for the lifetime of the transport so sends
+            // are not rejected as Closed. Loopback is still in-process only.
+            let (a, b) = loopback_pair("cli-local", "cli-peer");
+            Ok(TransportKind::Loopback {
+                local: a,
+                _peer: Box::new(b),
+            })
         }
         "lossy" => {
             let mut config = LossyConfig::mild();
-            if let Some(v) = t.latency_ms { config.latency_ms = v; }
-            if let Some(v) = t.jitter_ms { config.jitter_ms = v; }
-            if let Some(v) = t.loss_pct { config.loss_pct = v; }
-            if let Some(v) = t.duplicate_pct { config.duplicate_pct = v; }
-            if let Some(v) = t.corrupt_pct { config.corrupt_pct = v; }
-            if let Some(v) = t.reorder_pct { config.reorder_pct = v; }
+            if let Some(v) = t.latency_ms {
+                config.latency_ms = v;
+            }
+            if let Some(v) = t.jitter_ms {
+                config.jitter_ms = v;
+            }
+            if let Some(v) = t.loss_pct {
+                config.loss_pct = v;
+            }
+            if let Some(v) = t.duplicate_pct {
+                config.duplicate_pct = v;
+            }
+            if let Some(v) = t.corrupt_pct {
+                config.corrupt_pct = v;
+            }
+            if let Some(v) = t.reorder_pct {
+                config.reorder_pct = v;
+            }
             config.mtu = t.mtu.max(1);
-            if let Some(v) = t.seed { config.seed = v; }
-            let (a, _b) = lossy_pair("cli-local", "cli-peer", config);
-            Ok(TransportKind::Lossy(a))
+            if let Some(v) = t.seed {
+                config.seed = v;
+            }
+            let (a, b) = lossy_pair("cli-local", "cli-peer", config);
+            Ok(TransportKind::Lossy {
+                local: a,
+                _peer: Box::new(b),
+            })
         }
         "udp" => {
-            let local: std::net::SocketAddr = t.local.as_deref().context("missing local addr")?.parse()?;
-            let peer: std::net::SocketAddr = t.peer.as_deref().context("missing peer addr")?.parse()?;
+            let local: std::net::SocketAddr =
+                t.local.as_deref().context("missing local addr")?.parse()?;
+            let peer: std::net::SocketAddr =
+                t.peer.as_deref().context("missing peer addr")?.parse()?;
             let tr = UdpTransport::bind("cli-udp", local, peer, t.mtu.max(1)).await?;
             Ok(TransportKind::Udp(tr))
         }
-        "serial" => bail!("serial transport needs the optional `serial` feature; see docs/hardware.md (no real hardware can be opened from this binary)"),
+        "serial" => {
+            #[cfg(feature = "serial")]
+            {
+                let port = t.port.as_deref().context("missing serial port")?;
+                let baud = t.baud.unwrap_or(9600);
+                let sp = telegnosis_transport::serial::real::SerialPort::open(port, baud)
+                    .map_err(|e| anyhow::anyhow!("opening serial port {port}: {e}"))?;
+                let tr = telegnosis_transport::SerialTransport::new(sp, "cli-serial", t.mtu.max(1));
+                Ok(TransportKind::Serial(tr))
+            }
+            #[cfg(not(feature = "serial"))]
+            {
+                bail!(
+                    "serial transport requires rebuilding with --features serial (cargo build -p telegnosis-cli --features serial); see docs/hardware.md"
+                );
+            }
+        }
         other => bail!("unknown transport kind: {other}"),
     }
 }
 
 #[allow(clippy::large_enum_variant)]
-/// Three transport arms; boxing would add indirection for a one-off wrapper.
+/// Transport arms; boxing a held peer end keeps loopback/lossy pairs alive.
 enum TransportKind {
-    Loopback(LoopbackTransport),
-    Lossy(LossySimulator),
+    Loopback {
+        local: LoopbackTransport,
+        _peer: Box<LoopbackTransport>,
+    },
+    Lossy {
+        local: LossySimulator,
+        _peer: Box<LossySimulator>,
+    },
     Udp(UdpTransport),
+    #[cfg(feature = "serial")]
+    Serial(telegnosis_transport::SerialTransport<telegnosis_transport::serial::real::SerialPort>),
 }
 
 impl Transport for TransportKind {
     fn info(&self) -> telegnosis_transport::TransportInfo {
         match self {
-            Self::Loopback(t) => t.info(),
-            Self::Lossy(t) => t.info(),
+            Self::Loopback { local: t, .. } => t.info(),
+            Self::Lossy { local: t, .. } => t.info(),
             Self::Udp(t) => t.info(),
+            #[cfg(feature = "serial")]
+            Self::Serial(t) => t.info(),
         }
     }
     fn status(&self) -> telegnosis_transport::LinkStatus {
         match self {
-            Self::Loopback(t) => t.status(),
-            Self::Lossy(t) => t.status(),
+            Self::Loopback { local: t, .. } => t.status(),
+            Self::Lossy { local: t, .. } => t.status(),
             Self::Udp(t) => t.status(),
+            #[cfg(feature = "serial")]
+            Self::Serial(t) => t.status(),
         }
     }
     async fn mtu(&self) -> usize {
         match self {
-            Self::Loopback(t) => t.mtu().await,
-            Self::Lossy(t) => t.mtu().await,
+            Self::Loopback { local: t, .. } => t.mtu().await,
+            Self::Lossy { local: t, .. } => t.mtu().await,
             Self::Udp(t) => t.mtu().await,
+            #[cfg(feature = "serial")]
+            Self::Serial(t) => t.mtu().await,
         }
     }
     async fn send(&mut self, frame: &[u8]) -> Result<(), telegnosis_transport::TransportError> {
         match self {
-            Self::Loopback(t) => t.send(frame).await,
-            Self::Lossy(t) => t.send(frame).await,
+            Self::Loopback { local: t, .. } => t.send(frame).await,
+            Self::Lossy { local: t, .. } => t.send(frame).await,
             Self::Udp(t) => t.send(frame).await,
+            #[cfg(feature = "serial")]
+            Self::Serial(t) => t.send(frame).await,
         }
     }
     async fn recv(&mut self) -> Result<Option<Vec<u8>>, telegnosis_transport::TransportError> {
         match self {
-            Self::Loopback(t) => t.recv().await,
-            Self::Lossy(t) => t.recv().await,
+            Self::Loopback { local: t, .. } => t.recv().await,
+            Self::Lossy { local: t, .. } => t.recv().await,
             Self::Udp(t) => t.recv().await,
+            #[cfg(feature = "serial")]
+            Self::Serial(t) => t.recv().await,
         }
     }
 }
@@ -545,6 +643,7 @@ async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
+    node.max_frame_size = cfg.transmission.max_frame_size;
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
     let result = node.send_text(&mut t, &dest_ref, &text).await?;
@@ -574,6 +673,7 @@ async fn cmd_send_seed(
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
+    node.max_frame_size = cfg.transmission.max_frame_size;
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
     let result = node
@@ -630,15 +730,19 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
                 }
             }
         };
-        // validate + persist
-        if let Err(e) = node.record_inbound(frame.clone()) {
-            println!("(rejected: {e})");
-            continue;
-        }
-        print_message(&frame)?;
+        // validate + persist (fragments are buffered until reassembled)
+        let complete = match node.handle_inbound(&frame) {
+            Ok(Some(w)) => w,
+            Ok(None) => continue,
+            Err(e) => {
+                println!("(rejected: {e})");
+                continue;
+            }
+        };
+        print_message(&complete)?;
         // AI decision (no auto-transmission; drafts only)
         if let Some(adapter) = ai.as_mut() {
-            let (header, payload) = validate_received(&frame, now_ms(), None)?;
+            let (header, payload) = validate_received(&complete, now_ms(), None)?;
             let sender_fp = hex::encode(fingerprint8(&header.sender));
             let inbound = telegnosis_ai::AiInbound {
                 msg_id_hex: hex::encode(header.msg_id),
@@ -689,7 +793,14 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
 }
 
 fn print_message(bytes: &[u8]) -> Result<()> {
-    let (header, payload) = validate_received(bytes, now_ms(), None)?;
+    // Inbox messages were verified at ingest; allow viewing them after expiry too.
+    let (header, payload) = match validate_received(bytes, now_ms(), None) {
+        Ok(v) => v,
+        Err(_) => {
+            let env = telegnosis_protocol::decode_envelope(bytes)?;
+            (env.header, env.payload)
+        }
+    };
     println!("---");
     println!("type:    {}", header.msg_type);
     println!("sender:  {}", hex::encode(fingerprint8(&header.sender)));
@@ -806,7 +917,10 @@ fn cmd_messages_show(cli: &Cli, id: &str) -> Result<()> {
     let target = id.to_lowercase();
     for e in &node.inbox {
         let bytes = hex::decode(&e.envelope_hex)?;
-        let (h, _) = validate_received(&bytes, now_ms(), None)?;
+        let h = match validate_received(&bytes, now_ms(), None) {
+            Ok((h, _)) => h,
+            Err(_) => telegnosis_protocol::decode_envelope(&bytes)?.header,
+        };
         if hex::encode(h.msg_id) == target {
             print_message(&bytes)?;
             return Ok(());
@@ -1127,6 +1241,22 @@ async fn main() -> Result<()> {
             sampler,
             count,
         } => cmd_seed_synthesize(seed, sampler, *count),
+        Commands::Seed { command } => match command {
+            SeedSubcommands::Generate => cmd_seed_generate(),
+            SeedSubcommands::Inspect { seed } => cmd_seed_inspect(seed),
+            SeedSubcommands::Synthesize {
+                seed,
+                sampler,
+                count,
+            } => cmd_seed_synthesize(seed, sampler, *count),
+        },
+        Commands::Peers { command } => match command {
+            PeersSubcommands::List => cmd_peers_list(&cli),
+        },
+        Commands::Messages { command } => match command {
+            MessagesSubcommands::List => cmd_messages_list(&cli),
+            MessagesSubcommands::Show { id } => cmd_messages_show(&cli, id),
+        },
         Commands::SendText {
             to,
             transport,

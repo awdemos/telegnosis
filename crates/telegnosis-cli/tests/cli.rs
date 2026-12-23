@@ -90,3 +90,206 @@ fn simulate_demo_passes_without_network() {
         stdout
     );
 }
+
+fn write_udp_config(dir: &Path, local: &str, peer: &str, allow_send: bool) -> String {
+    let cfg_path = cfg(dir);
+    let json = serde_json::json!({
+        "version": 1,
+        "dir": dir.join("node").to_string_lossy().to_string(),
+        "transmission": {
+            "allow_send": allow_send,
+            "rate_limit_per_minute": 60,
+            "max_frame_size": 256,
+            "duty_cycle_pct": 0
+        },
+        "transports": {
+            "satellite": {
+                "kind": "udp",
+                "local": local,
+                "peer": peer,
+                "mtu": 256
+            }
+        },
+        "ai": { "enabled": false, "program": null, "allow_transmission": false }
+    });
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    cfg_path
+}
+
+fn init_node_in(cfg_path: &str) -> String {
+    let out = bin()
+        .args(["--config", cfg_path, "init"])
+        .output()
+        .expect("run init");
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("public key:"))
+        .expect("public key line");
+    line.split(':')
+        .nth(1)
+        .expect("pubkey value")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn udp_two_process_send_listen_and_outbox_safety() {
+    let base = tmp_dir("udp-e2e");
+    let a_dir = base.join("a");
+    let b_dir = base.join("b");
+    std::fs::create_dir_all(&a_dir).unwrap();
+    std::fs::create_dir_all(&b_dir).unwrap();
+
+    // Pick two free UDP ports for the pair.
+    let s1 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let s2 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr_a = s1.local_addr().unwrap().to_string();
+    let addr_b = s2.local_addr().unwrap().to_string();
+    drop(s1);
+    drop(s2);
+
+    let cfg_a = write_udp_config(&a_dir, &addr_a, &addr_b, false);
+    let cfg_b = write_udp_config(&b_dir, &addr_b, &addr_a, true);
+
+    let pk_a = init_node_in(&cfg_a);
+    let _pk_b = init_node_in(&cfg_b);
+
+    // Receiver-only default: B is allowed to send, A is not. Verify A refuses to send.
+    let refuse = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "send-text",
+            "--to",
+            &_pk_b,
+            "--transport",
+            "satellite",
+            "should be refused",
+        ])
+        .output()
+        .expect("send on receive-only node");
+    assert!(!refuse.status.success(), "receive-only send must fail");
+
+    let mut listener = bin()
+        .args([
+            "--config",
+            &cfg_a,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn listener");
+
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let long_message = "hello over satellite udp link ".repeat(12);
+    let send_out = bin()
+        .args([
+            "--config",
+            &cfg_b,
+            "send-text",
+            "--to",
+            &pk_a,
+            "--transport",
+            "satellite",
+            &long_message,
+        ])
+        .output()
+        .expect("send text");
+    assert!(
+        send_out.status.success(),
+        "send failed: {}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    let output = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(_status) = listener.try_wait().unwrap() {
+                break listener.wait_with_output().unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "listener timed out");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    assert!(
+        output.status.success(),
+        "listener failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listen_stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        listen_stdout.contains(&long_message),
+        "listener did not print reassembled text: {listen_stdout}"
+    );
+
+    // `messages list`, `messages show`, and nested `peers list` read persisted state.
+    let list_out = bin()
+        .args(["--config", &cfg_a, "messages", "list"])
+        .output()
+        .expect("messages list");
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("text"), "messages list: {list_stdout}");
+    let msg_id = list_stdout
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_whitespace().next())
+        .expect("msg id in list")
+        .to_string();
+    let show_out = bin()
+        .args(["--config", &cfg_a, "messages", "show", &msg_id])
+        .output()
+        .expect("messages show");
+    assert!(
+        String::from_utf8_lossy(&show_out.stdout).contains(&long_message),
+        "messages show failed: {}",
+        String::from_utf8_lossy(&show_out.stdout)
+    );
+    let peers_out = bin()
+        .args(["--config", &cfg_a, "peers", "list"])
+        .output()
+        .expect("peers list");
+    assert!(
+        String::from_utf8_lossy(&peers_out.stdout).contains("fingerprint"),
+        "peers list failed"
+    );
+
+    // Transmitter side must enforce rate limits from config.
+    let flood_cfg = write_udp_config(&b_dir, &addr_b, &addr_a, true);
+    let mut f_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&flood_cfg).unwrap()).unwrap();
+    f_v["transmission"]["rate_limit_per_minute"] = serde_json::json!(2);
+    std::fs::write(&flood_cfg, serde_json::to_string_pretty(&f_v).unwrap()).unwrap();
+    let mut rate_limited = false;
+    for i in 0..4 {
+        let r = bin()
+            .args([
+                "--config",
+                &flood_cfg,
+                "send-text",
+                "--to",
+                &pk_a,
+                "--transport",
+                "satellite",
+                &format!("rate check {i}"),
+            ])
+            .output()
+            .unwrap();
+        if !r.status.success() {
+            rate_limited = true;
+            break;
+        }
+    }
+    assert!(rate_limited, "expected rate limit to reject rapid sends");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

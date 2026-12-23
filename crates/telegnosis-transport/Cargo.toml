@@ -16,6 +16,7 @@ serial = ["dep:serialport"]
 [dependencies.serialport]
 version = "4"
 optional = true
+default-features = false
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

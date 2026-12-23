@@ -181,9 +181,7 @@ pub mod real {
             let port = serialport::new(port_name, baud_rate)
                 .timeout(std::time::Duration::from_millis(500))
                 .open()?;
-            Ok(Self {
-                port: Box::new(port),
-            })
+            Ok(Self { port })
         }
     }
 

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "dir": "udp-node-a",
+  "transmission": { "allow_send": true, "rate_limit_per_minute": 10, "max_frame_size": 512, "duty_cycle_pct": 0 },
+  "transports": {
+    "udp": { "kind": "udp", "local": "127.0.0.1:31000", "peer": "127.0.0.1:31001", "mtu": 512 }
+  },
+  "ai": { "enabled": false, "program": null, "allow_transmission": false }
+}
