@@ -100,7 +100,7 @@ pub enum NodeError {
     Transport(String),
     #[error("invalid ack: {0}")]
     InvalidAck(String),
-    #[error("state files exist without identity.secret at {0} (refusing to wipe inbox/outbox/replay); move them aside or use a fresh directory")]
+    #[error("identity/public/state files exist without identity.secret (blocking file: {0}; refusing to overwrite or wipe); move the blocking file aside or use a fresh directory")]
     StateAlreadyExists(PathBuf),
 }
 
@@ -181,6 +181,17 @@ pub enum IngestOutcome {
     Delivered(Vec<u8>),
     BufferedFragment,
     Duplicate(Vec<u8>),
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }
 
 fn entry_wire_expired(e: &OutboxEntry, now: u64) -> bool {
@@ -614,6 +625,12 @@ impl Node {
             replay_version: 2,
         };
         let bytes = serde_json::to_vec(&view)?;
+        if bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(NodeError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "serialized state exceeds size limit",
+            )));
+        }
         write_atomic(&self.dir.join("state.json"), &bytes)
     }
 
@@ -704,6 +721,11 @@ impl Node {
         public_key: [u8; 32],
         name: Option<String>,
     ) -> Result<(), NodeError> {
+        if name.as_ref().map(|n| n.len() > 256).unwrap_or(false) {
+            return Err(NodeError::InvalidPeerRef(
+                "peer name exceeds 256 bytes".into(),
+            ));
+        }
         let now = now_ms();
         self.with_transaction(|node| {
             node.upsert_peer_at(public_key, name, now);
@@ -712,6 +734,7 @@ impl Node {
     }
 
     fn upsert_peer_at(&mut self, public_key: [u8; 32], name: Option<String>, now: u64) {
+        let name = name.map(|s| truncate_utf8(&s, 256));
         if let Some(p) = self.peers.iter_mut().find(|p| p.public_key == public_key) {
             if name.is_some() {
                 p.name = name;
@@ -895,7 +918,7 @@ impl Node {
                     last_error: None,
                     expired: node.max_attempts <= 1,
                     created_ms: now,
-                    transport_label: node.transport_label.clone(),
+                    transport_label: truncate_utf8(&node.transport_label, 128),
                     dest,
                     claim_token: 0,
                     claim_until_ms: 0,
@@ -1208,7 +1231,7 @@ impl Node {
                     e.claim_until_ms = 0;
                     if let Some((_sent, err)) = results.get(token) {
                         e.attempts = e.attempts.saturating_add(1);
-                        e.last_error = err.clone();
+                        e.last_error = err.as_deref().map(|s| truncate_utf8(s, 512));
                         e.next_retry_ms =
                             now.saturating_add(backoff_ms(node.base_backoff_ms, e.attempts));
                         e.expired = e.expired
@@ -1341,7 +1364,32 @@ impl Node {
                 } else if !node.sent_ids.contains(&ack_hex) {
                     return Err(NodeError::UnknownAck);
                 }
+                let has_target = node.outbox.iter().any(|e| e.msg_id_hex == ack_hex);
+                let allow_write = node.allow_inbound(now);
+                if !allow_write && !has_target {
+                    // No outbox slot to free and inbound write budget exhausted:
+                    // make no state mutation and persist nothing.
+                    return Ok((false, false));
+                }
                 node.outbox.retain(|e| e.msg_id_hex != ack_hex);
+                node.replay.check(scoped_key, now)?;
+                let sender = inner_header.sender;
+                node.upsert_peer_at(sender, None, now);
+                if allow_write {
+                    node.inbox.push(InboxEntry {
+                        envelope_hex: hex::encode(&complete_wire),
+                        received_ms: now,
+                    });
+                    while node.inbox.len() > MAX_INBOX_ENTRIES
+                        || node.inbox_hex_bytes() > MAX_INBOX_HEX_BYTES
+                    {
+                        if node.inbox.is_empty() {
+                            break;
+                        }
+                        node.inbox.remove(0);
+                    }
+                }
+                return Ok((true, true));
             }
             if !node.allow_inbound(now) {
                 return Err(NodeError::RateLimited {
@@ -1731,7 +1779,13 @@ fn valid_loaded_inbox_entry(e: &InboxEntry) -> bool {
 }
 
 fn valid_loaded_outbox_entry(e: &OutboxEntry) -> bool {
-    !e.frames.is_empty()
+    e.msg_id_hex.len() <= 128
+        && e.transport_label.len() <= 1_024
+        && e.last_error
+            .as_deref()
+            .map(|s| s.len() <= 2_048)
+            .unwrap_or(true)
+        && !e.frames.is_empty()
         && e.frames.len() <= MAX_FRAGMENTS
         && e.frames
             .iter()
