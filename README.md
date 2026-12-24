@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (196 passing tests on default features, 199 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
+Test coverage (197 passing tests on default features, 200 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact/exact strings, samplers, determinism, golden digest, extreme count bounds)
-- Protocol (`telegnosis-protocol`): 38 tests (canonical/encryption/schema roundtrips, `try_encode_envelope`, scoped replay keys, fragment group hashes and metadata)
+- Protocol (`telegnosis-protocol`): 39 tests (prior tests plus `fragment_payload` direct-call bounds rejecting >`MAX_REASSEMBLY_BUFFER` and capping chunks to `MAX_PAYLOAD_LEN - 4` so every emitted fragment set is both encodable and reassemblable)
 - Transport (`telegnosis-transport`): 32 default tests, 34 with `--all-features` (serial stall budget + hard max age, 1200-baud trickle and multi-pause exact delivery, episode-bounded N-bogus-header recovery, cancellation-safe partial buffering, UDP family/broadcast, lossy bounds/peer-drop)
-- Node (`telegnosis-node`): 66 integration tests (prior tests plus strict ACK recipient binding rejecting legacy `sent_ids`-only ACKs lacking `sent_dests`)
-- AI adapters (`telegnosis-ai`): 12 tests (nonblocking Unix pipes/process-group cleanup, `finish_after_line` timeout grace without +50ms sleep, cancel flag reaping, `Unavailable` mapping)
-- CLI (`telegnosis-cli`): 36 default tests (37 with `--all-features`; prior tests plus `listen --once` SIGINT cancelling inline AI worker promptly with child reaping, strict multi-transport default errors, SIGINT reaping of in-flight AI child, loopback labels)
+- Node (`telegnosis-node`): 66 integration tests (strict ACK recipient binding, outbox TTL eviction/clear, inbound write budget, peer/state size guards, bounded locks and `O_NOFOLLOW`, multi-handle atomicity)
+- AI adapters (`telegnosis-ai`): 12 tests (nonblocking Unix pipes/process-group cleanup, timeout grace without +50ms sleep, cancel flag reaping, `Unavailable` mapping)
+- CLI (`telegnosis-cli`): 36 default tests (37 with `--all-features`; cancellable `--once` and non-`--once` AI on SIGINT with child reaping, strict multi-transport default errors, loopback labels)
 
 ## License
 
