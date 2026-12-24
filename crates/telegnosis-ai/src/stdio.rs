@@ -29,6 +29,7 @@ pub struct StdioAiAdapter {
     program: String,
     args: Vec<String>,
     timeout: Duration,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl StdioAiAdapter {
@@ -37,7 +38,15 @@ impl StdioAiAdapter {
             program: program.to_string(),
             args,
             timeout: DEFAULT_TIMEOUT,
+            cancel_flag: None,
         }
+    }
+
+    /// Attach a shared cancellation flag: when set to true, an in-progress roundtrip
+    /// aborts promptly and `on_message` kills/reaps its child group via normal cleanup.
+    pub fn with_cancel_flag(mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -173,9 +182,21 @@ impl AiAdapter for StdioAiAdapter {
         // `stdin` and `stdout` are owned by the roundtrip helper and dropped BEFORE
         // it returns, so pipes are closed before any process-group cleanup runs.
         #[cfg(unix)]
-        let io_result = unix_pipe_roundtrip(stdin, stdout, &stdin_data, self.timeout);
+        let io_result = unix_pipe_roundtrip(
+            stdin,
+            stdout,
+            &stdin_data,
+            self.timeout,
+            self.cancel_flag.as_deref(),
+        );
         #[cfg(not(unix))]
-        let io_result = nonunix_pipe_roundtrip(stdin, stdout, &stdin_data, self.timeout);
+        let io_result = nonunix_pipe_roundtrip(
+            stdin,
+            stdout,
+            &stdin_data,
+            self.timeout,
+            self.cancel_flag.as_deref(),
+        );
 
         self.finish_after_line(&mut child, io_result)
     }
@@ -204,6 +225,7 @@ fn unix_pipe_roundtrip(
     stdout: std::process::ChildStdout,
     stdin_data: &str,
     timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, AiError> {
     use std::os::unix::io::AsRawFd;
 
@@ -224,6 +246,12 @@ fn unix_pipe_roundtrip(
     let deadline = Instant::now() + timeout;
 
     while !got_line {
+        if cancel
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            return Err(AiError::Unavailable("cancelled".into()));
+        }
         let now = Instant::now();
         if now >= deadline {
             return Err(AiError::Unavailable(format!(
@@ -361,6 +389,7 @@ fn nonunix_pipe_roundtrip(
     stdout: std::process::ChildStdout,
     stdin_data: &str,
     timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, AiError> {
     use std::io::{BufRead, Write};
     use std::sync::mpsc;
@@ -384,6 +413,13 @@ fn nonunix_pipe_roundtrip(
         })();
         let _ = tx.send(res);
     });
+    if cancel
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(false)
+    {
+        drop(rx);
+        return Err(AiError::Unavailable("cancelled".into()));
+    }
     let out = rx.recv_timeout(timeout).unwrap_or_else(|_| {
         Err(AiError::Unavailable(format!(
             "child timed out after {timeout:?}"
