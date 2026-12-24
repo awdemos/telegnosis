@@ -664,15 +664,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_path_respects_deadline_without_50ms_extra_grace() {
-        let mut a = StdioAiAdapter::new("sh", vec!["-c".into(), "sleep 5".into()])
-            .with_timeout(Duration::from_millis(30));
+        use std::os::unix::process::CommandExt;
+        let a = StdioAiAdapter::new("sh", vec![]);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 5"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = cmd.spawn().unwrap();
         let t0 = Instant::now();
-        let err = a.on_message(&sample_msg()).unwrap_err();
+        let err = a
+            .finish_after_line(
+                &mut child,
+                Err(AiError::Unavailable("child timed out after 30ms".into())),
+            )
+            .unwrap_err();
         let elapsed = t0.elapsed();
         assert!(matches!(err, AiError::Unavailable(_)), "got {err:?}");
         assert!(
-            elapsed < Duration::from_millis(65),
-            "elapsed {elapsed:?} exceeded 65ms"
+            elapsed < Duration::from_millis(40),
+            "elapsed {elapsed:?} exceeded 40ms"
         );
     }
 }

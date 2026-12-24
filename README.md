@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (194 passing tests on default features, 197 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
+Test coverage (196 passing tests on default features, 199 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact/exact strings, samplers, determinism, golden digest, extreme count bounds)
 - Protocol (`telegnosis-protocol`): 38 tests (canonical/encryption/schema roundtrips, `try_encode_envelope`, scoped replay keys, fragment group hashes and metadata)
 - Transport (`telegnosis-transport`): 32 default tests, 34 with `--all-features` (serial stall budget + hard max age, 1200-baud trickle and multi-pause exact delivery, episode-bounded N-bogus-header recovery, cancellation-safe partial buffering, UDP family/broadcast, lossy bounds/peer-drop)
-- Node (`telegnosis-node`): 65 integration tests (prior tests plus `beacon_count` saturating overflow guard on corrupted `state.json`)
-- AI adapters (`telegnosis-ai`): 12 tests (nonblocking Unix pipes/process-group cleanup, strict timeout budget, shared cancel flag cleanup, `Unavailable` mapping)
-- CLI (`telegnosis-cli`): 35 default tests (36 with `--all-features`; prior tests plus multi-transport send/listen refusal without explicit `--transport` instead of loopback black-hole, clean loopback labels, SIGINT reaping of in-flight AI child, non-panicking `self-test`/`simulate-demo`)
+- Node (`telegnosis-node`): 66 integration tests (prior tests plus strict ACK recipient binding rejecting legacy `sent_ids`-only ACKs lacking `sent_dests`)
+- AI adapters (`telegnosis-ai`): 12 tests (nonblocking Unix pipes/process-group cleanup, `finish_after_line` timeout grace without +50ms sleep, cancel flag reaping, `Unavailable` mapping)
+- CLI (`telegnosis-cli`): 36 default tests (37 with `--all-features`; prior tests plus `listen --once` SIGINT cancelling inline AI worker promptly with child reaping, strict multi-transport default errors, SIGINT reaping of in-flight AI child, loopback labels)
 
 ## License
 
