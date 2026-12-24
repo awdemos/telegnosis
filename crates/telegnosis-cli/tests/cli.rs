@@ -2153,3 +2153,87 @@ fn ai_args_and_timeout_run_interpreter_without_multiword_program() {
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn seed_synthesize_seed_line_roundtrips_exact_digest_and_tripod_count_capped() {
+    let out = bin()
+        .args([
+            "seed",
+            "synthesize",
+            "0.285123456789,0.0123456789,1.23456789",
+            "--sampler",
+            "vogel-spiral",
+            "--count",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let seed_line = text
+        .lines()
+        .find(|l| l.starts_with("seed:"))
+        .unwrap()
+        .trim_start_matches("seed:")
+        .trim()
+        .to_string();
+    let digest1 = text
+        .lines()
+        .find(|l| l.starts_with("digest:"))
+        .unwrap()
+        .to_string();
+
+    let out2 = bin()
+        .args([
+            "seed",
+            "synthesize",
+            &seed_line,
+            "--sampler",
+            "vogel-spiral",
+            "--count",
+            "16",
+        ])
+        .output()
+        .unwrap();
+    let text2 = String::from_utf8_lossy(&out2.stdout);
+    let digest2 = text2
+        .lines()
+        .find(|l| l.starts_with("digest:"))
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        digest1, digest2,
+        "synthesize seed line must roundtrip exact digest"
+    );
+
+    let tripod_bad = bin()
+        .args([
+            "seed",
+            "synthesize",
+            "0.285,0.01,1.0",
+            "--sampler",
+            "harmonic-tripod",
+            "--count",
+            "500000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !tripod_bad.status.success(),
+        "tripod count above 349525 must be rejected, not clamped"
+    );
+
+    let underscore = bin()
+        .args([
+            "seed",
+            "synthesize",
+            "0.285,0.01,1.0",
+            "--sampler",
+            "cartesian_grid",
+            "--count",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(underscore.status.success());
+}

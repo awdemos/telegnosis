@@ -26,9 +26,10 @@ impl SamplerKind {
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s {
+        let norm = s.trim().to_ascii_lowercase().replace('_', "-");
+        match norm.as_str() {
             "cartesian-grid" | "cartesian" => Some(SamplerKind::CartesianGrid),
-            "rule-of-thirds" | "rule_of_thirds" => Some(SamplerKind::RuleOfThirds),
+            "rule-of-thirds" => Some(SamplerKind::RuleOfThirds),
             "vogel-spiral" | "vogel" => Some(SamplerKind::VogelSpiral),
             "harmonic-tripod" | "tripod" => Some(SamplerKind::HarmonicTripod),
             _ => None,

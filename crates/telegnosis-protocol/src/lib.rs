@@ -10,7 +10,7 @@ pub mod fragment;
 pub mod message;
 pub mod payload;
 
-pub use codec::{crc32, decode_envelope, encode_envelope, Envelope};
+pub use codec::{crc32, decode_envelope, encode_envelope, try_encode_envelope, Envelope};
 pub use crypto::{
     decrypt_payload, encrypt_payload, fingerprint8, fragment_group_prefix, scoped_msg_key,
     sign_identity, verify, Identity,
@@ -74,6 +74,7 @@ impl Default for ReplayGuard {
 }
 
 impl ReplayGuard {
+    /// Construct with capacity `max(1, capacity)` (passing 0 yields capacity 1).
     pub fn new(capacity: usize) -> Self {
         ReplayGuard {
             seen: HashMap::new(),
@@ -317,7 +318,7 @@ pub fn decrypt_envelope_payload_at(
     if msg.header.payload_len as usize != msg.payload.len() {
         return Err(ProtocolError::Malformed("payload_len mismatch"));
     }
-    let wire = encode_envelope(&msg.header, &msg.payload, msg.signature);
+    let wire = try_encode_envelope(&msg.header, &msg.payload, msg.signature)?;
     validate_received(&wire, now, None)?;
     let aad = envelope_aead_aad(&msg.header);
     let pt = crypto::decrypt_payload_aad(self_x25519_secret, &msg.payload, &aad)?;
