@@ -51,7 +51,7 @@ telegnosis --config udp-node-b.json send-text --to <peer> --transport udp "hello
 
 - `examples/loopback.json` — in-process testing (receive-only by default)
 - `examples/lossy-sim.json` — noisy-link simulation. Exact `TransportCfg` JSON keys for `lossy`: `latency_ms` (u64 ms, default 0), `jitter_ms` (u64 ms, default 0), `loss_pct` (fraction `0.0..=1.0`, e.g. `0.2` = 20% loss, despite `_pct` suffix), `duplicate_pct` (fraction, default 0), `corrupt_pct` (fraction, default 0), `reorder_pct` (fraction, default 0), `seed` (optional u64 RNG seed), `mtu` (256..=65507). Unspecified impairment fields default to `0`. UDP keys: `local`, `peer`, `mtu`. Serial keys: `port`, `baud` (1..=4000000, default 9600), `mtu`, `max_partial_age_ms` (optional 1000..=300000, default 15000).
-- Transport selection when `--transport` is omitted on `listen`, `send-text`, or `send-seed`: uses `"loopback"` if present in `transports`; otherwise the single configured transport if exactly one exists; otherwise built-in `"loopback"` ONLY when `transports` is empty (no config or empty transports map). If two or more non-loopback transports are configured and `--transport` is omitted, the command errors and lists the available transport names instead of silently using loopback (never silently sending into an unconnected loopback pair). Explicit `--transport loopback` always works (implicit in-process pair if not configured) and prints `loopback (in-process)`. When no config file exists at all (and no explicit `--config`/`TELEGNOSIS_LINK_CONFIG` is given), `listen`/`init`/`pubkey`/read-only commands fall back to the default receive-only config; with `--dir` an identity initialized via `telegnosis --dir n1 init` can immediately run `telegnosis --dir n1 listen` (in-process loopback default).
+- Transport selection when `--transport` is omitted on `listen`, `send-text`, or `send-seed`: uses `"loopback"` if present in `transports`; otherwise the single configured transport if exactly one exists; otherwise built-in `"loopback"` ONLY when `transports` is empty (no config or empty transports map). If two or more transports are configured without a `"loopback"` key and `--transport` is omitted, the command errors and lists the available transport names instead of silently falling back to loopback. Explicit `--transport loopback` always works (implicit in-process pair if not configured) and prints `loopback (in-process)`. When no config file exists at all (and no explicit `--config`/`TELEGNOSIS_LINK_CONFIG` is given), `listen`/`init`/`pubkey`/read-only commands fall back to the default receive-only config; with `--dir` an identity initialized via `telegnosis --dir n1 init` can immediately run `telegnosis --dir n1 listen` (in-process loopback default).
 - `examples/udp-node-a.json` / `examples/udp-node-b.json` — two-node localhost UDP pair (`allow_send: true`, for local demos)
 - `examples/serial-radio.example.json` — radio/SDR over serial (needs `--features serial`)
 - `examples/serial-underwater.example.json` — underwater acoustic over serial (needs `--features serial`)
@@ -89,6 +89,9 @@ telegnosis peers list             (alias: peers-list)
 telegnosis seed generate          (alias: seed-generate)
 telegnosis seed inspect <seed>    (alias: seed-inspect)
 telegnosis seed synthesize <seed> (alias: seed-synthesize)
+
+telegnosis outbox list            (alias: outbox-list)
+telegnosis outbox clear
 ```
 
 `<name>` in `--transport` is a key inside the config's `"transports"` object (for example `"udp"` in `udp-node-a.json` or `"satellite"` in `satellite-udp.json`).
@@ -104,7 +107,7 @@ The program must:
 
 The AI **never** originates transmissions by itself. Only drafts/notices are printed for the operator; autonomous AI transmission is not implemented by the protocol or CLI. `ai.allow_transmission` is accepted in config (default false) for forward compatibility but does not enable AI sends.
 
-During long-running `telegnosis listen` (without `--once`), AI calls run on a single background worker at a time so a slow adapter never delays receiving, ACKs, outbox retries, or Ctrl-C shutdown. Messages that arrive while an AI call is still running are still received, stored, and ACKed normally, but skip AI draft analysis. With `--once` and AI enabled, the listener runs the AI adapter once inline on the first delivered message before exiting.
+During long-running `telegnosis listen` (without `--once`), AI calls run on a single background worker at a time so a slow adapter never delays receiving, ACKs, outbox retries, or Ctrl-C shutdown. Messages that arrive while an AI call is still running are still received, stored, and ACKed normally, but skip AI draft analysis. With `--once` and AI enabled, the listener runs the AI adapter once on the first delivered message before exiting (also interruptible by Ctrl-C: SIGINT cancels the AI call, kills and reaps its child, and exits 0 promptly).
 
 See `docs/ai-stdio.md` for the wire contract.
 

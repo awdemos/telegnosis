@@ -2597,10 +2597,17 @@ read line; sleep 30
     .unwrap()
     .to_wire_bytes();
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.send_to(&wire, b_local.parse::<std::net::SocketAddr>().unwrap())
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    let before = pids_matching(&script_s);
+    let target: std::net::SocketAddr = b_local.parse().unwrap();
+    let start_dl = Instant::now() + Duration::from_secs(4);
+    let mut before = Vec::new();
+    while Instant::now() < start_dl {
+        sock.send_to(&wire, target).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        before = pids_matching(&script_s);
+        if !before.is_empty() {
+            break;
+        }
+    }
 
     let _ = std::process::Command::new("kill")
         .args(["-INT", &listener.id().to_string()])
@@ -2638,5 +2645,152 @@ read line; sleep 30
     assert!(
         after.is_empty(),
         "in-flight AI child must be killed/reaped on SIGINT, remaining: {after:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn listen_once_sigint_cancels_inline_ai_promptly_without_leaking_child() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let base = tmp_dir("once-ai-sigint");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b_path = write_udp_config(&dir_b, &b_local, "127.0.0.1:9", false);
+    let script_path = base.join("once_slow_ai.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh
+read line; sleep 30; printf '{\"decision\":\"ignore\"}\\n'
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script_s = script_path.to_string_lossy().to_string();
+
+    let mut cfg_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
+    cfg_v["ai"] = serde_json::json!({
+        "enabled": true, "program": script_s, "timeout_ms": 60000, "allow_transmission": false
+    });
+    std::fs::write(&cfg_b_path, serde_json::to_vec(&cfg_v).unwrap()).unwrap();
+    init_node_in(&cfg_b_path);
+    let pk_b: [u8; 32] = hex::decode(
+        std::fs::read_to_string(dir_b.join("node/identity.public"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+
+    let out_file = std::fs::File::create(base.join("out.log")).unwrap();
+    let mut listener = bin()
+        .args([
+            "--config",
+            &cfg_b_path,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::from(out_file))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let wire = telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Text,
+        telegnosis_protocol::build_text_payload("trigger once ai"),
+        &telegnosis_protocol::Identity::generate(),
+        Some(pk_b),
+        0,
+        60_000,
+        1,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target: std::net::SocketAddr = b_local.parse().unwrap();
+    let start_dl = Instant::now() + Duration::from_secs(4);
+    let mut started = false;
+    while Instant::now() < start_dl {
+        sock.send_to(&wire, target).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let mut found = false;
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                if let Ok(cmd) = std::fs::read_to_string(e.path().join("cmdline")) {
+                    if cmd.contains(&script_s) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if found {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "once AI script never started");
+
+    let t_sig = Instant::now();
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", &listener.id().to_string()])
+        .status();
+    let dl = Instant::now() + Duration::from_secs(3);
+    let mut exited_ok = false;
+    while Instant::now() < dl {
+        if let Some(st) = listener.try_wait().unwrap() {
+            exited_ok = st.success();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !exited_ok {
+        let _ = listener.kill();
+    }
+    let _ = listener.wait();
+    let sig_ms = t_sig.elapsed().as_millis();
+
+    std::thread::sleep(Duration::from_millis(100));
+    let mut remaining = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            if let Ok(cmd) = std::fs::read_to_string(e.path().join("cmdline")) {
+                if cmd.contains(&script_s) {
+                    if let Some(pid) = e.file_name().to_str().map(|s| s.to_string()) {
+                        if pid != std::process::id().to_string() {
+                            remaining.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for pid in &remaining {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+    let log = std::fs::read_to_string(base.join("out.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        exited_ok,
+        "listen --once SIGINT during AI must exit 0, log: {log}"
+    );
+    assert!(
+        sig_ms < 2_000,
+        "listen --once SIGINT took {sig_ms}ms (AI timeout swallowed signal)"
+    );
+    assert!(
+        remaining.is_empty(),
+        "AI script still running after --once SIGINT: {remaining:?}"
     );
 }

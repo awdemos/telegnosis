@@ -772,7 +772,7 @@ fn resolve_transport_name(cfg: &Config, requested: Option<&str>) -> Result<Strin
         .collect::<Vec<_>>()
         .join(", ");
     bail!(
-        "multiple non-loopback transports configured ({list}); pass --transport <name> to select one (or explicit --transport loopback for in-process loopback)"
+        "multiple transports configured ({list}) without a default \"loopback\" key; pass --transport <name> to select one (or explicit --transport loopback for in-process loopback)"
     )
 }
 
@@ -1179,9 +1179,26 @@ async fn cmd_listen(cli: &Cli, transport_arg: Option<&str>, once: bool) -> Resul
             continue;
         }
         if once {
-            if let Some(adapter) = ai.as_mut() {
+            if let Some(mut adapter) = ai.take() {
                 if let Some(inbound) = build_ai_inbound(&complete) {
-                    print_ai_decision(adapter.on_message(&inbound));
+                    let (tx, mut rx) = tokio::sync::oneshot::channel::<AiWorkerMsg>();
+                    std::thread::spawn(move || {
+                        let res = adapter.on_message(&inbound);
+                        let _ = tx.send((adapter, res));
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = &mut ctrl_c => {
+                            tprintln!("(interrupt received, shutting down cleanly)");
+                            ai_cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut rx).await;
+                        }
+                        res = &mut rx => {
+                            if let Ok((_adapter, result)) = res {
+                                print_ai_decision(result);
+                            }
+                        }
+                    }
                 }
             }
             break;

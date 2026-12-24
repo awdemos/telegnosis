@@ -1361,7 +1361,9 @@ impl Node {
                             "ack signer is not original recipient".into(),
                         ));
                     }
-                } else if !node.sent_ids.contains(&ack_hex) {
+                } else {
+                    // Never accept an ACK without a verified recipient binding in
+                    // outbox or sent_dests (legacy sent_ids-only entries lack dest binding).
                     return Err(NodeError::UnknownAck);
                 }
                 let has_target = node.outbox.iter().any(|e| e.msg_id_hex == ack_hex);
