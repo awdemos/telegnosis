@@ -128,6 +128,28 @@ pub struct TransportCfg {
     pub port: Option<String>,
     #[serde(default)]
     pub baud: Option<u32>,
+    #[serde(default)]
+    pub max_partial_age_ms: Option<u64>,
+}
+impl Default for TransportCfg {
+    fn default() -> Self {
+        Self {
+            kind: "loopback".into(),
+            local: None,
+            peer: None,
+            mtu: default_mtu(),
+            latency_ms: None,
+            jitter_ms: None,
+            loss_pct: None,
+            duplicate_pct: None,
+            corrupt_pct: None,
+            reorder_pct: None,
+            seed: None,
+            port: None,
+            baud: None,
+            max_partial_age_ms: None,
+        }
+    }
 }
 fn default_mtu() -> usize {
     256
@@ -316,6 +338,13 @@ impl Config {
                             errs.push(format!("transport {name}: baud must be 1..=4000000"));
                         }
                     }
+                    if t.max_partial_age_ms
+                        .is_some_and(|ms| !(1_000..=300_000).contains(&ms))
+                    {
+                        errs.push(format!(
+                            "transport {name}: max_partial_age_ms must be in 1000..=300000 when set"
+                        ));
+                    }
                 }
                 other => errs.push(format!("transport {name}: unknown kind '{other}'")),
             }
@@ -386,16 +415,16 @@ enum Commands {
     SendText {
         #[arg(long)]
         to: String,
-        #[arg(long, default_value = "loopback")]
-        transport: String,
+        #[arg(long)]
+        transport: Option<String>,
         #[arg(required = true)]
         message: Vec<String>,
     },
     SendSeed {
         #[arg(long)]
         to: String,
-        #[arg(long, default_value = "loopback")]
-        transport: String,
+        #[arg(long)]
+        transport: Option<String>,
         #[arg(allow_hyphen_values = true)]
         seed: String,
         #[arg(long, default_value = "rule-of-thirds")]
@@ -404,8 +433,8 @@ enum Commands {
         count: usize,
     },
     Listen {
-        #[arg(long, default_value = "loopback")]
-        transport: String,
+        #[arg(long)]
+        transport: Option<String>,
         #[arg(long)]
         once: bool,
     },
@@ -604,7 +633,7 @@ fn cmd_config_validate(cli: &Cli) -> Result<()> {
                 cfg.transmission.allow_send
             );
             if !cfg.transmission.allow_send {
-                tprintln!("NOTE: transmission disabled (transmission.allow_send=false). `telegnosis send ...` will refuse.");
+                tprintln!("NOTE: transmission disabled (transmission.allow_send=false). `telegnosis send-text`/`send-seed` will refuse.");
             }
             Ok(())
         }
@@ -723,21 +752,44 @@ async fn open_send_transport(cfg: &Config, which: &str) -> Result<TransportKind>
     open_transport_inner(cfg, which, true).await
 }
 
+fn resolve_transport_name(cfg: &Config, requested: Option<&str>) -> String {
+    if let Some(r) = requested {
+        return r.to_string();
+    }
+    if cfg.transports.contains_key("loopback") {
+        return "loopback".to_string();
+    }
+    if cfg.transports.len() == 1 {
+        if let Some(k) = cfg.transports.keys().next() {
+            return k.clone();
+        }
+    }
+    "loopback".to_string()
+}
+
 async fn open_transport_inner(
     cfg: &Config,
     which: &str,
     ephemeral_udp_local: bool,
 ) -> Result<TransportKind> {
-    let t = cfg.transports.get(which).ok_or_else(|| {
-        anyhow::anyhow!(
-            "transport '{which}' not found in config (known: {})",
-            cfg.transports
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })?;
+    let implicit_loopback;
+    let t = match cfg.transports.get(which) {
+        Some(t) => t,
+        None if which == "loopback" => {
+            implicit_loopback = TransportCfg::default();
+            &implicit_loopback
+        }
+        None => {
+            bail!(
+                "transport '{which}' not found in config (known: {})",
+                cfg.transports
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    };
     if !(256..=65_507).contains(&t.mtu) {
         bail!(
             "transport '{which}' mtu must be 256..=65507, got {} (min 256 fits envelopes, ACKs, and fragmentation)",
@@ -797,6 +849,10 @@ async fn open_transport_inner(
                 let sp = telegnosis_transport::serial::real::SerialPort::open(port, baud)
                     .map_err(|e| anyhow::anyhow!("opening serial port {port}: {e}"))?;
                 let tr = telegnosis_transport::SerialTransport::new(sp, "cli-serial", t.mtu);
+                let tr = match t.max_partial_age_ms {
+                    Some(ms) => tr.with_max_partial_age(std::time::Duration::from_millis(ms)),
+                    None => tr,
+                };
                 Ok(TransportKind::Serial(tr))
             }
             #[cfg(not(feature = "serial"))]
@@ -874,10 +930,17 @@ impl Transport for TransportKind {
     }
 }
 
-async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+async fn cmd_send_text(
+    cli: &Cli,
+    to: &str,
+    transport_arg: Option<&str>,
+    msg: &[String],
+) -> Result<()> {
+    let cfg = load_config_or_default(cli)?;
     validate_cfg_or_bail(&cfg)?;
     require_transmission(&cfg)?;
+    let transport_name = resolve_transport_name(&cfg, transport_arg);
+    let transport_name = transport_name.as_str();
     let text = msg.join(" ");
     let mut t = open_send_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
@@ -906,13 +969,15 @@ async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]
 async fn cmd_send_seed(
     cli: &Cli,
     to: &str,
-    transport_name: &str,
+    transport_arg: Option<&str>,
     seed_str: &str,
     sampler_str: &str,
     count: usize,
 ) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+    let cfg = load_config_or_default(cli)?;
     validate_cfg_or_bail(&cfg)?;
+    let resolved_transport = resolve_transport_name(&cfg, transport_arg);
+    let transport_name = resolved_transport.as_str();
     require_transmission(&cfg)?;
     let seed = parse_seed_arg(seed_str)?;
     let kind = SamplerKind::from_str_opt(sampler_str)
@@ -945,9 +1010,11 @@ async fn cmd_send_seed(
     Ok(())
 }
 
-async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+async fn cmd_listen(cli: &Cli, transport_arg: Option<&str>, once: bool) -> Result<()> {
+    let cfg = load_config_or_default(cli)?;
     validate_cfg_or_bail(&cfg)?;
+    let transport_name = resolve_transport_name(&cfg, transport_arg);
+    let transport_name = transport_name.as_str();
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.transport_label = transport_name.to_string();
@@ -1005,10 +1072,19 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
         if cfg.transmission.allow_send
             && last_retry.elapsed() >= std::time::Duration::from_millis(500)
         {
-            if let Err(e) = node.retry_outbox(&mut t).await {
-                tprintln!("(outbox retry error: {e})");
+            tokio::select! {
+                biased;
+                _ = &mut ctrl_c => {
+                    tprintln!("(interrupt received, shutting down cleanly)");
+                    break;
+                }
+                r = node.retry_outbox(&mut t) => {
+                    if let Err(e) = r {
+                        tprintln!("(outbox retry error: {e})");
+                    }
+                    last_retry = tokio::time::Instant::now();
+                }
             }
-            last_retry = tokio::time::Instant::now();
         }
 
         let recv_res = tokio::select! {
@@ -1755,15 +1831,15 @@ async fn main() -> Result<()> {
             to,
             transport,
             message,
-        } => cmd_send_text(&cli, to, transport, message).await,
+        } => cmd_send_text(&cli, to, transport.as_deref(), message).await,
         Commands::SendSeed {
             to,
             transport,
             seed,
             sampler,
             count,
-        } => cmd_send_seed(&cli, to, transport, seed, sampler, *count).await,
-        Commands::Listen { transport, once } => cmd_listen(&cli, transport, *once).await,
+        } => cmd_send_seed(&cli, to, transport.as_deref(), seed, sampler, *count).await,
+        Commands::Listen { transport, once } => cmd_listen(&cli, transport.as_deref(), *once).await,
         Commands::PeersList => cmd_peers_list(&cli),
         Commands::MessagesList => cmd_messages_list(&cli),
         Commands::MessagesShow { id } => cmd_messages_show(&cli, id),

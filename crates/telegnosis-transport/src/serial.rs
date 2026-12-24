@@ -22,14 +22,21 @@ pub trait SerialIo: Send {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
 }
 
-const MAX_INCOMPLETE_AGE: std::time::Duration = std::time::Duration::from_millis(1_500);
+const INCOMPLETE_STALL_BUDGET: std::time::Duration = std::time::Duration::from_millis(1_500);
+const DEFAULT_MAX_PARTIAL_AGE: std::time::Duration = std::time::Duration::from_secs(15);
+
+struct PartialTracker {
+    first_ms: std::time::Instant,
+    last_progress: std::time::Instant,
+}
 
 pub struct SerialTransport<S: SerialIo> {
     io: S,
     name: String,
     mtu: usize,
     rx: VecDeque<u8>,
-    incomplete_since: Option<std::time::Instant>,
+    partial_tracker: Option<PartialTracker>,
+    max_partial_age: std::time::Duration,
 }
 
 impl<S: SerialIo> SerialTransport<S> {
@@ -39,8 +46,16 @@ impl<S: SerialIo> SerialTransport<S> {
             name: name.to_string(),
             mtu,
             rx: VecDeque::new(),
-            incomplete_since: None,
+            partial_tracker: None,
+            max_partial_age: DEFAULT_MAX_PARTIAL_AGE,
         }
+    }
+
+    /// Override hard maximum partial-frame age (default 15s). Frames still making byte
+    /// progress before this cap are never torn by the stall budget.
+    pub fn with_max_partial_age(mut self, max_age: std::time::Duration) -> Self {
+        self.max_partial_age = max_age.max(std::time::Duration::from_millis(1_000));
+        self
     }
 
     fn effective_max_len(&self) -> usize {
@@ -147,7 +162,7 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                     u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]) as usize;
                 if len > self.effective_max_len() {
                     if popped == 0 && self.resync_to_chain() {
-                        self.incomplete_since = None;
+                        self.partial_tracker = None;
                         continue;
                     }
                     let _ = self.rx.pop_front();
@@ -157,42 +172,40 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 if len == 0 {
                     let _ = self.rx.pop_front();
                     popped += 1;
-                    if self.rx.len() < 4 {
-                        self.incomplete_since = None;
-                    }
                     continue;
                 }
                 if self.rx.len() >= 4 + len {
                     let frame: Vec<u8> = self.rx.iter().skip(4).take(len).copied().collect();
                     self.rx.drain(..4 + len);
-                    self.incomplete_since = None;
+                    self.partial_tracker = None;
                     return Ok(Some(frame));
                 }
-                // Plausible but incomplete length prefix: never scan interior offsets
-                // while within the 1.5s partial-arrival budget. Track episode start `t0`
-                // across consecutive stalled bogus headers (not reset by trickle bytes
-                // or dropped suspect prefixes) so a burst of N bogus headers cannot
-                // multiply the stall by N. Episode clears once a frame is emitted,
-                // resync jumps to a chain, or buffer runs dry (<4 bytes).
-                let t0 = *self
-                    .incomplete_since
-                    .get_or_insert_with(std::time::Instant::now);
-                if t0.elapsed() >= MAX_INCOMPLETE_AGE {
+                // Plausible but incomplete prefix: never scan interior offsets while
+                // within budgets. Tear only when NO new bytes arrived for 1.5s (stall),
+                // or episode exceeded hard max_partial_age (15s default). Consecutive
+                // stalled headers in one episode share the same tracker, so their
+                // drops do not multiply wait time.
+                let now = std::time::Instant::now();
+                let tr = self.partial_tracker.get_or_insert(PartialTracker {
+                    first_ms: now,
+                    last_progress: now,
+                });
+                let stalled =
+                    now.saturating_duration_since(tr.last_progress) >= INCOMPLETE_STALL_BUDGET;
+                let too_old = now.saturating_duration_since(tr.first_ms) >= self.max_partial_age;
+                if stalled || too_old {
                     if self.resync_to_chain() {
-                        self.incomplete_since = None;
+                        self.partial_tracker = None;
                         continue;
                     }
                     self.rx.drain(..4);
                     popped += 1;
-                    if self.rx.len() < 4 {
-                        self.incomplete_since = None;
-                    }
                     continue;
                 }
                 break;
             }
             if self.rx.len() < 4 {
-                self.incomplete_since = None;
+                self.partial_tracker = None;
             }
             while self.rx.len() > MAX_SERIAL_FRAME + 4096 {
                 let _ = self.rx.pop_front();
@@ -207,6 +220,10 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 }
                 Ok(n) if n <= chunk.len() => {
                     self.rx.extend(&chunk[..n]);
+                    let now = std::time::Instant::now();
+                    if let Some(tr) = self.partial_tracker.as_mut() {
+                        tr.last_progress = now;
+                    }
                     tokio::task::yield_now().await;
                 }
                 Ok(n) => {
@@ -982,5 +999,57 @@ mod wave11_serial_tests {
             .unwrap();
         writer.await.unwrap();
         assert_eq!(got, frame);
+    }
+}
+
+#[cfg(test)]
+mod wave12_serial_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn slow_continuous_1200baud_trickle_frame_completes_exact() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        let payload = vec![0x5Au8; 256];
+        let mut wire = Vec::from(256u32.to_le_bytes());
+        wire.extend_from_slice(&payload);
+        let writer = tokio::spawn(async move {
+            for b in wire {
+                modem_a.write_all(&[b]).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            }
+        });
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(4), sb.recv())
+            .await
+            .expect("slow continuous ~1200 baud frame must not be torn")
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn multi_pause_frame_with_total_span_over_1_5s_completes_exact() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        let payload: Vec<u8> = (0..200u16).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::from(200u32.to_le_bytes());
+        wire.extend_from_slice(&payload);
+        let writer = tokio::spawn(async move {
+            modem_a.write_all(&wire[..53]).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            modem_a.write_all(&wire[53..104]).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            modem_a.write_all(&wire[104..155]).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+            modem_a.write_all(&wire[155..]).unwrap();
+        });
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(4), sb.recv())
+            .await
+            .expect("multi-pause frame (3x550ms pauses, 1.65s span) must complete exact")
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, payload);
     }
 }

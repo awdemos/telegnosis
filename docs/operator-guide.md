@@ -2,7 +2,7 @@
 
 ## Safety model
 
-- Transmission is **disabled by default**. `telegnosis send ...` refuses unless `transmission.allow_send = true` is set in the config file — and the operator runs the explicit send command.
+- Transmission is **disabled by default**. `telegnosis send-text` / `send-seed` refuse unless `transmission.allow_send = true` is set in the config file — and the operator runs the explicit send command.
 - Default behavior is receive-only (`telegnosis listen`).
 - Durability: inbox/outbox/peer state survive restart under the configured state directory.
 - Rate limiting is enforced in the CLI (`rate_limit_per_minute`). Duty cycling is recorded but not enforced by the protocol layer.
@@ -50,7 +50,8 @@ telegnosis --config udp-node-b.json send-text --to <peer> --transport udp "hello
 ## Example configs
 
 - `examples/loopback.json` — in-process testing (receive-only by default)
-- `examples/lossy-sim.json` — noisy-link simulation (`loss_pct` is a fraction in `0.0..=1.0`, so `0.2` is 20% loss; `allow_send: true` with 3 sends/min limit)
+- `examples/lossy-sim.json` — noisy-link simulation. Exact `TransportCfg` JSON keys for `lossy`: `latency_ms` (u64 ms, default 0), `jitter_ms` (u64 ms, default 0), `loss_pct` (fraction `0.0..=1.0`, e.g. `0.2` = 20% loss, despite `_pct` suffix), `duplicate_pct` (fraction, default 0), `corrupt_pct` (fraction, default 0), `reorder_pct` (fraction, default 0), `seed` (optional u64 RNG seed), `mtu` (256..=65507). Unspecified impairment fields default to `0`. UDP keys: `local`, `peer`, `mtu`. Serial keys: `port`, `baud` (1..=4000000, default 9600), `mtu`, `max_partial_age_ms` (optional 1000..=300000, default 15000).
+- Transport selection when `--transport` is omitted on `listen`, `send-text`, or `send-seed`: uses `"loopback"` if present in `transports`, otherwise the single configured transport if exactly one exists, otherwise built-in `"loopback"`. `--transport loopback` also works when `"loopback"` is not in `transports` (implicit in-process loopback pair). When no config file exists at all (and no explicit `--config`/`TELEGNOSIS_LINK_CONFIG` is given), `listen`/`init`/`pubkey`/read-only commands fall back to the default receive-only config; with `--dir` an identity initialized via `telegnosis --dir n1 init` can immediately run `telegnosis --dir n1 listen` (in-process loopback default).
 - `examples/udp-node-a.json` / `examples/udp-node-b.json` — two-node localhost UDP pair (`allow_send: true`, for local demos)
 - `examples/serial-radio.example.json` — radio/SDR over serial (needs `--features serial`)
 - `examples/serial-underwater.example.json` — underwater acoustic over serial (needs `--features serial`)

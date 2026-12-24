@@ -2237,3 +2237,126 @@ fn seed_synthesize_seed_line_roundtrips_exact_digest_and_tripod_count_capped() {
         .unwrap();
     assert!(underscore.status.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn listen_without_config_or_explicit_transport_uses_sensible_defaults() {
+    use std::time::{Duration, Instant};
+
+    let base = tmp_dir("listen-defaults");
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let init = bin()
+        .current_dir(&base)
+        .env("HOME", &home)
+        .env_remove("TELEGNOSIS_LINK_CONFIG")
+        .args(["--dir", "node1", "init"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    assert!(String::from_utf8_lossy(&init.stdout).contains("telegnosis --dir node1 peers list"));
+
+    for extra_args in [
+        &["--dir", "node1", "listen", "--transport", "loopback"][..],
+        &["--dir", "node1", "listen"][..],
+    ] {
+        let mut child = bin()
+            .current_dir(&base)
+            .env("HOME", &home)
+            .env_remove("TELEGNOSIS_LINK_CONFIG")
+            .args(extra_args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let running = child.try_wait().unwrap().is_none();
+        if !running {
+            let _ = child.kill();
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status();
+        let dl = Instant::now() + Duration::from_secs(3);
+        let mut exited_ok = false;
+        while Instant::now() < dl {
+            if let Some(st) = child.try_wait().unwrap() {
+                exited_ok = st.success();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if child.try_wait().unwrap().is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(
+            running && exited_ok,
+            "listen {extra_args:?} failed to run or exit cleanly"
+        );
+    }
+
+    // Single non-loopback transport in config: bare `listen` picks it.
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    std::fs::create_dir_all(base.join("u")).unwrap();
+    let cfg_p = write_udp_config(&base.join("u"), &local, "127.0.0.1:9", false);
+    init_node_in(&cfg_p);
+    let mut child = bin()
+        .args(["--config", &cfg_p, "listen"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    let running_udp = child.try_wait().unwrap().is_none();
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let dl = Instant::now() + Duration::from_secs(3);
+    let mut ok_exit = false;
+    while Instant::now() < dl {
+        if let Some(st) = child.try_wait().unwrap() {
+            ok_exit = st.success();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        running_udp && ok_exit,
+        "bare listen on single-udp config failed"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn serial_max_partial_age_config_validation() {
+    let base = tmp_dir("serial-partial-age-cfg");
+    std::fs::create_dir_all(&base).unwrap();
+    for (ms, ok) in [
+        (500u64, false),
+        (1000, true),
+        (20_000, true),
+        (300_001, false),
+    ] {
+        let p = base.join(format!("s{ms}.json"));
+        let v = serde_json::json!({
+            "version": 1,
+            "dir": base.join("node").to_string_lossy(),
+            "transports": {"r": {"kind": "serial", "port": "/dev/null", "baud": 9600, "mtu": 256, "max_partial_age_ms": ms}},
+            "transmission": {"allow_send": false}
+        });
+        std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+        let out = bin()
+            .args(["--config", p.to_str().unwrap(), "config-validate"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "max_partial_age_ms={ms}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
