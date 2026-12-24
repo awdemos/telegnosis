@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::error::{ProtocolError, ProtocolResult};
+use crate::message::MAX_PAYLOAD_LEN;
 
 pub const MAX_FRAGMENTS: usize = 64;
 pub const MAX_REASSEMBLY_BUFFER: usize = 4096 * 2; // bounded 2x payload cap
@@ -22,12 +23,22 @@ pub struct Fragment {
 }
 
 /// Split `payload` into fragments each fitting inside `frame_payload_limit`
-/// bytes (after the 4-byte fragment header). Returns one fragment per chunk.
+/// bytes (after the 4-byte fragment header, chunk capped at `MAX_PAYLOAD_LEN - 4`).
+/// Rejects payloads larger than `MAX_REASSEMBLY_BUFFER` or needing more than `MAX_FRAGMENTS`.
 pub fn fragment_payload(
     payload: &[u8],
     frame_payload_limit: usize,
 ) -> ProtocolResult<Vec<Fragment>> {
-    let chunk_limit = frame_payload_limit.saturating_sub(4);
+    if payload.len() > MAX_REASSEMBLY_BUFFER {
+        return Err(ProtocolError::PayloadTooLarge(
+            payload.len(),
+            MAX_REASSEMBLY_BUFFER,
+        ));
+    }
+    // Chunk size also capped so 4-byte fragment header + chunk fits MAX_PAYLOAD_LEN.
+    let chunk_limit = frame_payload_limit
+        .saturating_sub(4)
+        .min(MAX_PAYLOAD_LEN - 4);
     if chunk_limit == 0 {
         return Err(ProtocolError::Malformed("frame payload limit too small"));
     }
