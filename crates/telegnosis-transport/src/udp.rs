@@ -28,7 +28,14 @@ impl UdpTransport {
                 format!("udp mtu must be 1..=65507, got {mtu}"),
             ));
         }
+        if local.is_ipv4() != peer.is_ipv4() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("udp local {local} and peer {peer} must use the same address family"),
+            ));
+        }
         let socket = UdpSocket::bind(local).await?;
+        socket.set_broadcast(true)?;
         Ok(Self {
             socket,
             peer,
@@ -196,5 +203,34 @@ mod wave5_trunc_security_test {
             res.is_err(),
             "truncation attack datagram must not yield envelope prefix"
         );
+    }
+}
+
+#[cfg(test)]
+mod udp_wave9_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_rejects_mixed_family_and_enables_broadcast_option() {
+        let err = UdpTransport::bind(
+            "mixed",
+            "0.0.0.0:0".parse().unwrap(),
+            "[::1]:9999".parse().unwrap(),
+            256,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let t = UdpTransport::bind(
+            "bcast",
+            "0.0.0.0:0".parse().unwrap(),
+            "255.255.255.255:9999".parse().unwrap(),
+            256,
+        )
+        .await
+        .unwrap();
+        assert!(t.socket.broadcast().unwrap());
     }
 }

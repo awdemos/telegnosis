@@ -289,6 +289,17 @@ pub fn decrypt_envelope_payload(
     msg: &SignedMessage,
     self_x25519_secret: &[u8; 32],
 ) -> ProtocolResult<Vec<u8>> {
+    decrypt_envelope_payload_at(msg, self_x25519_secret, now_ms())
+}
+
+/// Like `decrypt_envelope_payload`, evaluating envelope expiry at caller-supplied
+/// `now` (ms since epoch) so DTN nodes with logical clocks can decrypt consistently
+/// with `validate_received(wire, now, guard)`.
+pub fn decrypt_envelope_payload_at(
+    msg: &SignedMessage,
+    self_x25519_secret: &[u8; 32],
+    now: u64,
+) -> ProtocolResult<Vec<u8>> {
     if msg.header.flags & FLAG_ENCRYPTED == 0 {
         return Err(ProtocolError::Malformed("message is not flagged encrypted"));
     }
@@ -307,7 +318,6 @@ pub fn decrypt_envelope_payload(
         return Err(ProtocolError::Malformed("payload_len mismatch"));
     }
     let wire = encode_envelope(&msg.header, &msg.payload, msg.signature);
-    let now = now_ms();
     validate_received(&wire, now, None)?;
     let aad = envelope_aead_aad(&msg.header);
     let pt = crypto::decrypt_payload_aad(self_x25519_secret, &msg.payload, &aad)?;

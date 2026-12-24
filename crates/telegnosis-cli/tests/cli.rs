@@ -1952,3 +1952,38 @@ fn seed_generate_printed_seed_line_roundtrips_exact_bytes() {
     let parsed = telegnosis_core::seed::Seed::from_compact_string(seed_str).unwrap();
     assert_eq!(hex::encode(parsed.to_bytes()), bytes_hex);
 }
+
+#[test]
+fn udp_validation_rejects_mixed_address_families_and_accepts_same_family() {
+    let base = tmp_dir("udp-family-cfg");
+    for (local, peer, ok) in [
+        ("0.0.0.0:12345", "[::1]:12346", false),
+        ("[::]:12345", "127.0.0.1:12346", false),
+        ("127.0.0.1:12345", "127.0.0.1:12346", true),
+        ("0.0.0.0:12345", "255.255.255.255:12346", true),
+    ] {
+        let p = base.join(format!(
+            "cfg-{}.json",
+            local.replace([':', '.', '[', ']'], "_")
+        ));
+        let json = serde_json::json!({
+            "version": 1,
+            "dir": base.join("node").to_string_lossy(),
+            "transports": {"u": {"kind": "udp", "local": local, "peer": peer, "mtu": 256}},
+            "transmission": {"allow_send": false},
+            "ai": {"enabled": false}
+        });
+        std::fs::write(&p, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        let out = bin()
+            .args(["--config", p.to_str().unwrap(), "config-validate"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            ok,
+            "local={local} peer={peer} expected ok={ok}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

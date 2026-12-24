@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (164 passing tests on default features, 167 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
+Test coverage (176 passing tests on default features, 179 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
 
 - Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 36 tests (prior tests plus decrypted payload schema enforcement, `KNOWN_FLAGS_MASK` unknown-flag rejection, global-cap multi-group owner eviction, `add_fragment_with_meta` sibling metadata, canonical `-0.0` seed normalization and fallible seed/readout builder validation, beacon payload version schema, expiry saturation rejection)
-- Transport (`telegnosis-transport`): 19 default tests, 21 with `--all-features` (including plausible under-MTU bogus serial length prefix resync and loopback configured-MTU reporting)
-- Node (`telegnosis-node`): 59 integration tests (prior tests plus existing 0-byte `state.json` fail-closed on open-handle transactions, bounded ring-buffer state visitors and validated inbox load filtering, sibling outer fragment metadata and outer/inner `dest` consistency, transport-label-stuck outbox entries expiring by wire TTL with `clear_outbox` recovery, inbound persistence token budget with duplicate exemption, bounded 10s `Node::create` lock wait, `O_NOFOLLOW` secret open and lone `identity.public` self-heal guard)
-- AI adapters (`telegnosis-ai`): 11 tests (thread-free nonblocking Unix adapter, `setsid` escapee bounds, non-zero child exit mapped to `AiError::Unavailable` on empty/partial stdout)
-- CLI (`telegnosis-cli`): 27 default tests (28 with `--all-features` incl. serial hangup exit status; prior tests plus strict `pubkey` config error handling, non-blocking single-flight background AI keeping ACKs and SIGINT responsive, `outbox clear` and no-config read-only `--dir` commands, exact-roundtrip `seed generate` string, strict `pubkey` config)
+- Protocol (`telegnosis-protocol`): 37 tests (prior tests plus decrypted payload schema enforcement, `KNOWN_FLAGS_MASK` unknown-flag rejection, global-cap multi-group owner eviction, sibling metadata, canonical `-0.0` seed normalization and fallible seed/readout builder validation, beacon version schema, expiry saturation rejection, `decrypt_envelope_payload_at` logical clock and 4035-byte encrypt ceiling)
+- Transport (`telegnosis-transport`): 26 default tests, 28 with `--all-features` (including under-MTU bogus serial prefix recovery AND partial-frame non-tearing under interior-chain/zero-tail payloads, UDP family mismatch rejection and broadcast socket option, loopback configured MTU, lossy peer-drop close signaling, bounded lossy queues, full `clear_pending`)
+- Node (`telegnosis-node`): 62 integration tests (prior tests plus label-stuck outbox expiry and `clear_outbox`, inbound write-budget throttling with duplicates and failed ACKs exempt, bounded 10s `Node::create` lock, `O_NOFOLLOW` secret open, Ack generic send never ARQ-boxed, 30s claim lease with 5s Phase 2 send budget preventing concurrent double-pick)
+- AI adapters (`telegnosis-ai`): 11 tests (thread-free nonblocking Unix adapter, `setsid` escapee bounds, non-zero child exit mapped to `AiError::Unavailable`)
+- CLI (`telegnosis-cli`): 28 default tests (29 with `--all-features` incl. serial hangup exit status; prior tests plus `outbox clear`, no-config `--dir` read-only commands, exact `seed generate` string, `pubkey` config strictness, non-blocking AI, UDP family validation)
 
 ## License
 
