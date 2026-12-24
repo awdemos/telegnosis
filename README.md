@@ -145,14 +145,14 @@ cargo fmt --all --check
 cargo build --workspace --release
 ```
 
-Test coverage (182 passing tests on default features, 185 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
+Test coverage (187 passing tests on default features, 190 with `--all-features`, plus 1 `#[ignore]` crash-isolation helper; all passing):
 
-- Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact string, samplers, determinism, golden digest, extreme count overflow bounds)
-- Protocol (`telegnosis-protocol`): 37 tests (decrypted payload schema, `KNOWN_FLAGS_MASK`, global-cap eviction fairness, sibling fragment metadata, canonical `-0.0` seed and fallible seed/readout builders, beacon version schema, expiry saturation rejection, `decrypt_envelope_payload_at` and 4035-byte encrypt ceiling)
-- Transport (`telegnosis-transport`): 28 default tests, 30 with `--all-features` (serial under-MTU bogus prefix recovery with trailing noise and post-trickle liveness, partial-frame non-tearing with crafted interior/offset-4 lengths and zero tails, UDP family/broadcast checks, loopback MTU, lossy bounds/peer-drop/clear_pending)
-- Node (`telegnosis-node`): 64 integration tests (prior tests plus valid ACK outbox clear committing under inbound write-budget pressure with no unbudgeted ACK state writes, `upsert_peer` name length validation and bounded `transport_label`, state serialization size guard before atomic write)
-- AI adapters (`telegnosis-ai`): 11 tests (thread-free nonblocking Unix adapter, `setsid` escapee bounds, non-zero child exit mapped to `AiError::Unavailable`)
-- CLI (`telegnosis-cli`): 30 default tests (31 with `--all-features` incl. serial hangup exit status; prior tests plus `deny_unknown_fields` config validation, `transmission.max_attempts` and `ai.args`/`ai.timeout_ms` validation and execution, `config-validate` positional/flag conflict)
+- Core / FNS (`telegnosis-core`): 12 tests (seed layout, compact/exact strings, samplers, determinism, golden digest, extreme count bounds, consistent underscore/hyphen sampler names)
+- Protocol (`telegnosis-protocol`): 38 tests (prior tests plus `try_encode_envelope` checked header/payload length helper; 200k-op ReplayGuard model fuzz clean, header offsets/CRC/signature and AEAD domain separation verified)
+- Transport (`telegnosis-transport`): 30 default tests, 32 with `--all-features` (serial episode-timer resync bounded for N stalled bogus headers, 1.2s partial pause byte-exact live completion, under-MTU/trailing-noise/trickle liveness, partial-frame non-tearing, UDP family/broadcast, loopback MTU, lossy bounds/peer-drop)
+- Node (`telegnosis-node`): 64 integration tests (outbox TTL eviction and `clear_outbox`, inbound write budget with ACK outbox-clear commit decoupled, peer name/label/state size guards, bounded locks and `O_NOFOLLOW`)
+- AI adapters (`telegnosis-ai`): 12 tests (nonblocking Unix pipes/process group cleanup, no extra 50ms grace on timeout path, `Unavailable` mapping on non-zero exits)
+- CLI (`telegnosis-cli`): 31 default tests (32 with `--all-features` incl. serial hangup exit; strict unknown-field rejection, `max_attempts`/`ai.args`/`ai.timeout_ms`, `seed synthesize` exact `seed:` roundtrip and harmonic-tripod count cap matching Grid)
 
 ## License
 

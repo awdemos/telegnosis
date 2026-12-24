@@ -112,7 +112,14 @@ impl StdioAiAdapter {
                 }
             }
             Err(e) => {
-                let early = wait_briefly(child, Duration::from_millis(50));
+                // Timeout errors have already hit the absolute deadline: do not add grace sleep.
+                // BadResponse early-EOF gets a tiny 10ms window for child exit status reporting.
+                let grace = if matches!(e, AiError::BadResponse(_)) {
+                    Duration::from_millis(10)
+                } else {
+                    Duration::ZERO
+                };
+                let early = wait_briefly(child, grace);
                 reap_child(child);
                 match early {
                     Some(status) if !status.success() => {
@@ -616,5 +623,20 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     fn count_processes_with_token(_token: &str) -> usize {
         0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_path_respects_deadline_without_50ms_extra_grace() {
+        let mut a = StdioAiAdapter::new("sh", vec!["-c".into(), "sleep 5".into()])
+            .with_timeout(Duration::from_millis(30));
+        let t0 = Instant::now();
+        let err = a.on_message(&sample_msg()).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(matches!(err, AiError::Unavailable(_)), "got {err:?}");
+        assert!(
+            elapsed < Duration::from_millis(65),
+            "elapsed {elapsed:?} exceeded 65ms"
+        );
     }
 }

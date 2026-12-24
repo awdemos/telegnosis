@@ -29,7 +29,7 @@ pub struct SerialTransport<S: SerialIo> {
     name: String,
     mtu: usize,
     rx: VecDeque<u8>,
-    incomplete_prefix: Option<([u8; 4], std::time::Instant)>,
+    incomplete_since: Option<std::time::Instant>,
 }
 
 impl<S: SerialIo> SerialTransport<S> {
@@ -39,7 +39,7 @@ impl<S: SerialIo> SerialTransport<S> {
             name: name.to_string(),
             mtu,
             rx: VecDeque::new(),
-            incomplete_prefix: None,
+            incomplete_since: None,
         }
     }
 
@@ -146,8 +146,8 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 let len =
                     u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]) as usize;
                 if len > self.effective_max_len() {
-                    self.incomplete_prefix = None;
                     if popped == 0 && self.resync_to_chain() {
+                        self.incomplete_since = None;
                         continue;
                     }
                     let _ = self.rx.pop_front();
@@ -156,41 +156,43 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 }
                 if len == 0 {
                     let _ = self.rx.pop_front();
-                    self.incomplete_prefix = None;
                     popped += 1;
+                    if self.rx.len() < 4 {
+                        self.incomplete_since = None;
+                    }
                     continue;
                 }
                 if self.rx.len() >= 4 + len {
                     let frame: Vec<u8> = self.rx.iter().skip(4).take(len).copied().collect();
                     self.rx.drain(..4 + len);
-                    self.incomplete_prefix = None;
+                    self.incomplete_since = None;
                     return Ok(Some(frame));
                 }
                 // Plausible but incomplete length prefix: never scan interior offsets
-                // or match interior chains. Only track how long THIS exact front
-                // 4-byte header has remained incomplete (not reset by trickle bytes
-                // arriving behind it). After MAX_INCOMPLETE_AGE, jump to a complete
-                // frame chain if present, else drop just this 4-byte suspect header.
-                let hdr = [self.rx[0], self.rx[1], self.rx[2], self.rx[3]];
-                let now = std::time::Instant::now();
-                let since = match self.incomplete_prefix {
-                    Some((prev, t0)) if prev == hdr => t0,
-                    _ => {
-                        self.incomplete_prefix = Some((hdr, now));
-                        now
-                    }
-                };
-                if now.saturating_duration_since(since) >= MAX_INCOMPLETE_AGE {
+                // while within the 1.5s partial-arrival budget. Track episode start `t0`
+                // across consecutive stalled bogus headers (not reset by trickle bytes
+                // or dropped suspect prefixes) so a burst of N bogus headers cannot
+                // multiply the stall by N. Episode clears once a frame is emitted,
+                // resync jumps to a chain, or buffer runs dry (<4 bytes).
+                let t0 = *self
+                    .incomplete_since
+                    .get_or_insert_with(std::time::Instant::now);
+                if t0.elapsed() >= MAX_INCOMPLETE_AGE {
                     if self.resync_to_chain() {
-                        self.incomplete_prefix = None;
+                        self.incomplete_since = None;
                         continue;
                     }
                     self.rx.drain(..4);
-                    self.incomplete_prefix = None;
                     popped += 1;
+                    if self.rx.len() < 4 {
+                        self.incomplete_since = None;
+                    }
                     continue;
                 }
                 break;
+            }
+            if self.rx.len() < 4 {
+                self.incomplete_since = None;
             }
             while self.rx.len() > MAX_SERIAL_FRAME + 4096 {
                 let _ = self.rx.pop_front();
@@ -922,5 +924,63 @@ mod wave10_serial_tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), collect)
             .await
             .expect("must deliver valid post-noise frame after resync");
+    }
+}
+
+#[cfg(test)]
+mod wave11_serial_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ten_stalled_bogus_headers_do_not_multiply_episode_stall() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        // N=10 contiguous len=200 headers, valid 100B frame, and 20B 0xFF tail that defeats chain-to-end.
+        let mut stream = Vec::new();
+        for _ in 0..10 {
+            stream.extend_from_slice(&200u32.to_le_bytes());
+        }
+        let payload = vec![0x42u8; 100];
+        stream.extend_from_slice(&100u32.to_le_bytes());
+        stream.extend_from_slice(&payload);
+        stream.extend_from_slice(&[0xFFu8; 20]);
+        modem_a.write_all(&stream).unwrap();
+
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let t0 = std::time::Instant::now();
+        let collect = async {
+            loop {
+                if let Some(f) = sb.recv().await.unwrap() {
+                    if f == payload {
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(4), collect)
+            .await
+            .expect("10 stalled bogus headers must not stall valid delivery by N*1.5s");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn partial_frame_pause_1_2s_completes_byte_exact_live_recv() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        let mut frame = vec![0x33u8; 200];
+        frame[0] = 0x55;
+        let mut wire = Vec::from(200u32.to_le_bytes());
+        wire.extend_from_slice(&frame);
+        let writer = tokio::spawn(async move {
+            modem_a.write_all(&wire[..104]).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+            modem_a.write_all(&wire[104..]).unwrap();
+        });
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(3), sb.recv())
+            .await
+            .expect("partial frame completing at 1.2s must be delivered intact")
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, frame);
     }
 }

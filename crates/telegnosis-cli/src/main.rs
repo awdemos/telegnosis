@@ -377,6 +377,7 @@ enum Commands {
     SeedSynthesize {
         #[arg(allow_hyphen_values = true)]
         seed: String,
+        /// Sampler kind: cartesian-grid, rule-of-thirds (count fixed at 9), vogel-spiral, harmonic-tripod (points = 3*count)
         #[arg(long, default_value = "rule-of-thirds")]
         sampler: String,
         #[arg(long, default_value_t = 1)]
@@ -665,10 +666,10 @@ fn cmd_seed_inspect(seed_str: &str) -> Result<()> {
 
 fn validate_count_for_kind(kind: SamplerKind, count: usize) -> Result<u32> {
     use telegnosis_core::sampler::{MAX_GRID_SIDE, MAX_LINEAR_COUNT};
-    let max = if kind == SamplerKind::CartesianGrid {
-        MAX_GRID_SIDE
-    } else {
-        MAX_LINEAR_COUNT
+    let max = match kind {
+        SamplerKind::CartesianGrid => MAX_GRID_SIDE,
+        SamplerKind::HarmonicTripod => MAX_LINEAR_COUNT / 3,
+        _ => MAX_LINEAR_COUNT,
     };
     if count == 0 || count > max {
         bail!("count for {} must be 1..={max}, got {count}", kind.as_str());
@@ -689,7 +690,7 @@ fn cmd_seed_synthesize(seed_str: &str, sampler_str: &str, count: usize) -> Resul
     let g = Grid::new(kind, count);
     let stats = synthesize_weights(&seed, &g);
     let max_w = stats.weights.iter().cloned().fold(0.0f64, f64::max);
-    tprintln!("seed:     {}", seed.to_compact_string());
+    tprintln!("seed:     {}", seed.to_exact_string());
     tprintln!("sampler:  {} (count={})", kind.as_str(), stats.count);
     tprintln!("max weight: {:.4}", max_w);
     tprintln!(
@@ -934,7 +935,7 @@ async fn cmd_send_seed(
         "transport: {}",
         render_transport_label(&cfg, transport_name)
     );
-    tprintln!("seed:      {}", seed.to_compact_string());
+    tprintln!("seed:      {}", seed.to_exact_string());
     tprintln!("msg_id:    {}", result.msg_id_hex);
     tprintln!("session:   {}", result.session_id_hex);
     tprintln!("copies:    {}", result.sent_copies);

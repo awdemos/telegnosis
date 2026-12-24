@@ -26,6 +26,30 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// # Panics
 /// In debug builds, panics if `payload.len() > MAX_PAYLOAD_LEN` or `header.payload_len != payload.len()`.
 /// Callers should set `header.payload_len = payload.len() as u32` and respect `MAX_PAYLOAD_LEN`.
+/// In release builds this low-level fn does not re-check those invariants (emitted bytes would
+/// then be rejected by `decode_envelope`); untrusted headers should use `try_encode_envelope`.
+/// Checked variant of `encode_envelope` for callers with manually constructed headers.
+/// Returns `Err` instead of emitting undecodable wire bytes when `payload_len` mismatches
+/// `payload.len()` or payload exceeds `MAX_PAYLOAD_LEN`.
+pub fn try_encode_envelope(
+    header: &MessageHeader,
+    payload: &[u8],
+    signature: [u8; 64],
+) -> crate::error::ProtocolResult<Vec<u8>> {
+    if payload.len() > MAX_PAYLOAD_LEN {
+        return Err(crate::error::ProtocolError::PayloadTooLarge(
+            payload.len(),
+            MAX_PAYLOAD_LEN,
+        ));
+    }
+    if header.payload_len as usize != payload.len() {
+        return Err(crate::error::ProtocolError::Malformed(
+            "payload_len mismatch",
+        ));
+    }
+    Ok(encode_envelope(header, payload, signature))
+}
+
 pub fn encode_envelope(header: &MessageHeader, payload: &[u8], signature: [u8; 64]) -> Vec<u8> {
     debug_assert!(payload.len() <= MAX_PAYLOAD_LEN);
     debug_assert_eq!(header.payload_len as usize, payload.len());

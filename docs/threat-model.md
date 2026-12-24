@@ -9,22 +9,22 @@ ISR, not a strategic warning system, and not an agent-to-agent trust boundary.
 - Accidental/duplicate delivery (replay guard, persisted across restarts).
 - Oversized or malicious frames (bounded header/payload/envelope sizes, strict decode-before-process).
 - Malformed payloads (all parsers return typed errors, never panic).
-- Bit-level corruption (CRC-32/IEEE over the signed portion).
+- Bit-level corruption (CRC-32/IEEE over `header || payload || signature`; note Ed25519 signature covers `header || payload`).
 - Replays across restart (persisted seen-IDs).
-- Replay of an old identity (identity.secret is operator-managed; no recovery mechanism — see below).
+- Sender-scoped message-ID replay within the persisted 8,192-entry bounded replay window. Old or previously rotated-out identity keys are NOT revoked and remain accepted if still presented, so operators must filter keys externally if rotation revocation is required.
 
 ## What it does NOT protect against
 
 - Weak or compromised endpoints. A sender with a secret key can forge messages. There is no defense against a holder of a stolen identity.
 - Traffic analysis. Message lengths, timing and endpoints are visible. No anonymity, no cover traffic.
 - Semantic authenticity. A signed message only proves "this identity sent it", not "this identity believes this content". Telegnosis Link explicitly makes no claim that a received seed encodes a shared trained model or a shared understanding.
-- Physical links. The protocol assumes a transport with bounded loss, and partial reassembly is per-`Node`-instance memory (deliver fragments of one message to a single `Node` instance). Satellite/lossy links may deliver arbitrarily late or out of order; the node treats late-arriving frames as valid (delay-tolerant) but replay-protected.
+- Physical links. The protocol assumes a transport with bounded loss, and partial reassembly is per-`Node`-instance memory (deliver fragments of one message to a single `Node` instance). Satellite/lossy links may deliver arbitrarily late or out of order; the node treats late-arriving but still-unexpired frames as valid (delay-tolerant within expiry) and replay-protected; frames at or past `expires_ms` or with remaining validity above `max_accepted_ttl_ms` (default 24h) are rejected.
 - Bodies in space. The system assumes both ends run this protocol. No interoperability with other protocols or systems is claimed.
 
 ## Out of scope
 
 - Deniability of origin. Messages are signed with the sender's real key; there is no signer deniability.
-- Built-in confidentiality by default. Signed envelope is readable by anyone who can observe it. Use optional encryption (X25519 + HKDF + ChaCha20-Poly1305) for additional confidentiality; the default is plaintext-plus-signature.
+- Built-in confidentiality by default. Signed envelope is readable by anyone who can observe it. Protocol-crate optional encryption (`encrypt_with_identity` / `decrypt_envelope_payload`, X25519 + HKDF + ChaCha20-Poly1305) is available to library callers only: current `Node` ingest and the CLI `send-text`/`listen` paths are plaintext-only and reject `FLAG_ENCRYPTED` envelopes. Default wire traffic is plaintext-plus-signature.
 - Forward secrecy, session resumption, distributed consensus across peers.
 
 ## Cryptographic posture
@@ -42,7 +42,7 @@ ISR, not a strategic warning system, and not an agent-to-agent trust boundary.
 - `identity.public`: intended to be shared publicly.
 - The AI adapter never holds any secret. Autonomous AI-originated transmission is disabled by default.
 - Lost secret = unrecoverable identity. The system does not provide a recovery mechanism.
-- Identity rotation requires deleting the secret and regenerating. This is a manual, operator-run action.
+- Identity rotation is manual: on a used node with non-empty `state.json` or non-empty `identity.public`, deleting only `identity.secret` and running `keys-generate`/`init` fails with `StateAlreadyExists` by design (never wipes inbox/outbox/replay). To rotate, move or delete `identity.secret`, `identity.public`, and `state.json` aside (or use a fresh `--dir`), then run `init`. A fresh empty state self-heals automatically. Note this does not revoke the old key on remote peers.
 
 ## Rate limiting and duty cycling
 
