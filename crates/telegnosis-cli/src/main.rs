@@ -43,6 +43,7 @@ macro_rules! tprintln {
 // ---------------- config ----------------
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
     #[serde(default)]
@@ -56,6 +57,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TransmissionCfg {
     #[serde(default)]
     pub allow_send: bool,
@@ -73,6 +75,8 @@ pub struct TransmissionCfg {
     pub inbound_rate_per_minute: Option<u32>,
     #[serde(default)]
     pub inbound_burst: Option<u32>,
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
 }
 impl Default for TransmissionCfg {
     fn default() -> Self {
@@ -85,6 +89,7 @@ impl Default for TransmissionCfg {
             ack_burst: None,
             inbound_rate_per_minute: None,
             inbound_burst: None,
+            max_attempts: None,
         }
     }
 }
@@ -96,6 +101,7 @@ fn default_max_frame() -> usize {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TransportCfg {
     pub kind: String,
     #[serde(default)]
@@ -128,11 +134,16 @@ fn default_mtu() -> usize {
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct AiCfg {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub program: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub allow_transmission: bool,
 }
@@ -196,6 +207,23 @@ impl Config {
         }
         if self.transmission.ack_burst.is_some_and(|v| v > 100_000) {
             errs.push("transmission.ack_burst must be <= 100000 when set".into());
+        }
+        if self
+            .transmission
+            .max_attempts
+            .is_some_and(|v| !(1..=1_000).contains(&v))
+        {
+            errs.push("transmission.max_attempts must be in 1..=1000 when set".into());
+        }
+        if self
+            .ai
+            .timeout_ms
+            .is_some_and(|v| !(10..=120_000).contains(&v))
+        {
+            errs.push("ai.timeout_ms must be in 10..=120000 when set".into());
+        }
+        if self.ai.args.len() > 64 || self.ai.args.iter().any(|a| a.len() > 4_096) {
+            errs.push("ai.args must have at most 64 entries of <=4096 bytes each".into());
         }
         if let Some(d) = &self.dir {
             if d.trim().is_empty() {
@@ -338,6 +366,7 @@ enum Commands {
     Pubkey,
     KeysGenerate,
     ConfigValidate {
+        #[arg(conflicts_with = "config")]
         path: Option<String>,
     },
     SeedGenerate,
@@ -853,6 +882,9 @@ async fn cmd_send_text(cli: &Cli, to: &str, transport_name: &str, msg: &[String]
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
     node.max_frame_size = cfg.transmission.max_frame_size;
+    if let Some(m) = cfg.transmission.max_attempts {
+        node.max_attempts = m;
+    }
     node.transport_label = transport_name.to_string();
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
@@ -889,6 +921,9 @@ async fn cmd_send_seed(
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
     node.rate_limit_per_minute = cfg.transmission.rate_limit_per_minute;
     node.max_frame_size = cfg.transmission.max_frame_size;
+    if let Some(m) = cfg.transmission.max_attempts {
+        node.max_attempts = m;
+    }
     node.transport_label = transport_name.to_string();
     let dest_ref =
         PeerRef::from_str(to).map_err(|e| anyhow::anyhow!("invalid peer '{to}': {e}"))?;
@@ -934,7 +969,11 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
     let mut ai: Option<telegnosis_ai::StdioAiAdapter> = None;
     if cfg.ai.enabled {
         if let Some(program) = &cfg.ai.program {
-            ai = Some(telegnosis_ai::StdioAiAdapter::new(program, vec![]));
+            let mut adapter = telegnosis_ai::StdioAiAdapter::new(program, cfg.ai.args.clone());
+            if let Some(ms) = cfg.ai.timeout_ms {
+                adapter = adapter.with_timeout(std::time::Duration::from_millis(ms));
+            }
+            ai = Some(adapter);
             tprintln!("AI: enabled ({})", program);
         } else {
             tprintln!("AI: enabled but no program set — ignoring");
@@ -1327,7 +1366,7 @@ fn cmd_messages_list(cli: &Cli) -> Result<()> {
         tprintln!("(inbox empty)");
         return Ok(());
     }
-    tprintln!("{:<18}  {:<28}  {:<18}", "msg_id", "type", "received");
+    tprintln!("{:<32}  {:<28}  {:<18}", "msg_id", "type", "received");
     for e in &node.inbox {
         let (type_str, msg_id) = match hex::decode(&e.envelope_hex) {
             Ok(b) => match decode_stored_envelope(&b) {
@@ -1343,7 +1382,7 @@ fn cmd_messages_list(cli: &Cli) -> Result<()> {
             }
         };
         tprintln!(
-            "{:<18}  {:<28}  {:<18}",
+            "{:<32}  {:<28}  {:<18}",
             msg_id,
             type_str,
             display_time(e.received_ms)

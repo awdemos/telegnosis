@@ -23,7 +23,7 @@ telegnosis self-test
 telegnosis simulate-demo
 ```
 
-`telegnosis init` creates a fresh Ed25519 identity under the state directory (mode 0600). `telegnosis config-validate` parses and checks the config file.
+`telegnosis init` creates a fresh Ed25519 identity under the state directory (mode 0600). `telegnosis config-validate` parses and checks the config file (you may also pass a single positional path, e.g. `telegnosis config-validate examples/lossy-sim.json`, but NOT both positional path and `--config` together; passing both is a clap error). All config structs (`Config`, `transmission`, each `transports.<name>`, and `ai`) reject unknown JSON keys (`deny_unknown_fields`) so typos like `loss_pet` or `allowSend` fail `config-validate` instead of silently applying defaults. `transmission.max_attempts` (1..=1000, default 4) overrides ARQ max attempts.
 
 ## Two-terminal demo
 
@@ -94,7 +94,9 @@ telegnosis seed synthesize <seed> (alias: seed-synthesize)
 
 ## AI integration
 
-Create a small stdio program (e.g. a Python script) that:
+Set `ai.program` to a single executable path (for a Python script use an executable `.py` file with a `#!/usr/bin/env python3` shebang and execute permission, a shell wrapper script, or set `ai.program` to the interpreter path such as `/usr/bin/python3` and `ai.args` to `["/path/to/script.py"]`; `ai.args` is NOT string-split so never put `"python3 script.py"` in `ai.program` alone). Set `ai.timeout_ms` (10..=120000 ms) to override the default 10000 ms per-call timeout.
+
+The program must:
 
 1. Accepts newline-delimited JSON inbound on stdin: one JSON object per message.
 2. Responds with one JSON object on stdout describing the decision.

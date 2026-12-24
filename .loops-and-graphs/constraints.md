@@ -226,3 +226,18 @@ This file records accepted constraints from adversarial review waves so later sp
 - CONSTRAINT: `decrypt_envelope_payload_at(msg, secret, now)` evaluates expiry at caller-supplied clock; `decrypt_envelope_payload` delegates with `now_ms()`. `encrypt_with_identity` max plaintext is 4035 bytes (documented). `status = 1` Ack allowed by payload schema but intentionally rejected by Node ingest (constraint 109); docs state this explicitly.
   EVIDENCE: `decrypt_at_uses_caller_clock_and_encrypt_boundary_is_4035_bytes`.
   SCOPE: `telegnosis-protocol` encryption API, `docs/protocol.md`.
+- CONSTRAINT: `SerialTransport` plausible-incomplete prefixes (`len <= effective_max_len`, `len != 0`, `rx.len() < 4+len`) NEVER scan interior offsets or interior chains while age < `MAX_INCOMPLETE_AGE` (1.5s). Age is keyed by exact front 4 bytes (`incomplete_prefix: Option<([u8;4], Instant)>`) and is NOT reset by new bytes arriving behind the same front header. At age >= 1.5s: try `resync_to_chain()` (jumps to non-zero chain to buffer end), else `drain(..4)` dropping only the suspect 4-byte header. `len == 0` popped 1 byte and excluded from chains.
+  EVIDENCE: `offset4_crafted_inner_length_survives_partial_pause`, `bogus_under_mtu_prefix_with_trailing_noise_and_trickle_recovers_liveness`, `plausible_under_mtu_bitflip_prefix_cannot_stall_valid_frames`.
+  SCOPE: `telegnosis-transport/src/serial.rs`.
+
+- CONSTRAINT: Inbound Ack handling in `ingest_inbound` transaction: after status/signer/dest/sent_ids validation, `allow_write = node.allow_inbound(now)`. If `!allow_write && !has_target`, return `Ok((false, false))` BEFORE any mutation (no outbox/replay/memory change, no disk write). If `has_target` or `allow_write`, clear outbox, `replay.check`, upsert peer; only push inbox when `allow_write`; return `Ok((true, true))` so real outbox clears always persist. Non-Ack fresh messages check `allow_inbound` before `replay.check`/mutations.
+  EVIDENCE: `valid_ack_clears_outbox_even_when_inbound_budget_exhausted`.
+  SCOPE: `telegnosis-node` `ingest_inbound`.
+
+- CONSTRAINT: `upsert_peer` rejects `name` >256 bytes (`InvalidPeerRef`); `upsert_peer_at` truncates UTF-8 safely at 256 bytes. Outbox `transport_label` truncated to 128 chars, `last_error` to 512 chars, and `valid_loaded_outbox_entry` bounds `msg_id_hex`/`transport_label`/`last_error` string lengths. `persist_state` refuses to serialize/write a file exceeding `MAX_STATE_FILE_BYTES` (24 MiB) so valid `state.json` can never self-lock via oversized write.
+  EVIDENCE: `long_peer_name_rejected_and_transport_label_bounded`.
+  SCOPE: `telegnosis-node` persistence/peers/outbox.
+
+- CONSTRAINT: CLI config structs `Config`, `TransmissionCfg`, `TransportCfg`, `AiCfg` all use `#[serde(deny_unknown_fields)]`. Supported extra fields: `transmission.max_attempts: Option<u32>` (`1..=1000`, wired to `node.max_attempts` in send/listen), `ai.args: Vec<String>` (<=64 strings of <=4096 bytes, passed to `StdioAiAdapter::new`), `ai.timeout_ms: Option<u64>` (`10..=120_000`, applied via `.with_timeout`). `config-validate` positional `path` has `#[arg(conflicts_with = "config")]`. `messages list` `msg_id` column width `{:<32}`.
+  EVIDENCE: `config_rejects_unknown_fields_and_validates_new_options_and_conflict`, `ai_args_and_timeout_run_interpreter_without_multiword_program`.
+  SCOPE: `telegnosis-cli` config/commands, `docs/ai-stdio.md`, `docs/operator-guide.md`.

@@ -22,14 +22,14 @@ pub trait SerialIo: Send {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
 }
 
-const INCOMPLETE_RESYNC_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+const MAX_INCOMPLETE_AGE: std::time::Duration = std::time::Duration::from_millis(1_500);
 
 pub struct SerialTransport<S: SerialIo> {
     io: S,
     name: String,
     mtu: usize,
     rx: VecDeque<u8>,
-    incomplete_since: Option<std::time::Instant>,
+    incomplete_prefix: Option<([u8; 4], std::time::Instant)>,
 }
 
 impl<S: SerialIo> SerialTransport<S> {
@@ -39,7 +39,7 @@ impl<S: SerialIo> SerialTransport<S> {
             name: name.to_string(),
             mtu,
             rx: VecDeque::new(),
-            incomplete_since: None,
+            incomplete_prefix: None,
         }
     }
 
@@ -82,18 +82,6 @@ impl<S: SerialIo> SerialTransport<S> {
             pos += 4 + len;
             steps += 1;
         }
-    }
-
-    /// Recover a 4-byte bogus length header immediately followed by a complete valid
-    /// frame chain to buffer end. Never skips arbitrary interior offsets.
-    fn resync_after_incomplete_prefix(&mut self) -> bool {
-        if let Some(l4) = self.len_at(4) {
-            if l4 > 0 && l4 <= self.effective_max_len() && self.is_valid_chain_to_end(4) {
-                self.rx.drain(..4);
-                return true;
-            }
-        }
-        false
     }
 
     /// Find a plausible offset in the buffer that forms complete length-prefixed
@@ -158,7 +146,7 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 let len =
                     u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]) as usize;
                 if len > self.effective_max_len() {
-                    self.incomplete_since = None;
+                    self.incomplete_prefix = None;
                     if popped == 0 && self.resync_to_chain() {
                         continue;
                     }
@@ -168,27 +156,39 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 }
                 if len == 0 {
                     let _ = self.rx.pop_front();
+                    self.incomplete_prefix = None;
                     popped += 1;
                     continue;
                 }
                 if self.rx.len() >= 4 + len {
                     let frame: Vec<u8> = self.rx.iter().skip(4).take(len).copied().collect();
                     self.rx.drain(..4 + len);
-                    self.incomplete_since = None;
+                    self.incomplete_prefix = None;
                     return Ok(Some(frame));
                 }
                 // Plausible but incomplete length prefix: never scan interior offsets
-                // of a partial valid frame. Only consider the frame immediately after
-                // this 4-byte header, and only after a full quiet window with no new bytes.
-                let since = self
-                    .incomplete_since
-                    .get_or_insert_with(std::time::Instant::now);
-                if since.elapsed() >= INCOMPLETE_RESYNC_QUIET {
-                    if self.resync_after_incomplete_prefix() {
-                        self.incomplete_since = None;
+                // or match interior chains. Only track how long THIS exact front
+                // 4-byte header has remained incomplete (not reset by trickle bytes
+                // arriving behind it). After MAX_INCOMPLETE_AGE, jump to a complete
+                // frame chain if present, else drop just this 4-byte suspect header.
+                let hdr = [self.rx[0], self.rx[1], self.rx[2], self.rx[3]];
+                let now = std::time::Instant::now();
+                let since = match self.incomplete_prefix {
+                    Some((prev, t0)) if prev == hdr => t0,
+                    _ => {
+                        self.incomplete_prefix = Some((hdr, now));
+                        now
+                    }
+                };
+                if now.saturating_duration_since(since) >= MAX_INCOMPLETE_AGE {
+                    if self.resync_to_chain() {
+                        self.incomplete_prefix = None;
                         continue;
                     }
-                    self.incomplete_since = Some(std::time::Instant::now());
+                    self.rx.drain(..4);
+                    self.incomplete_prefix = None;
+                    popped += 1;
+                    continue;
                 }
                 break;
             }
@@ -205,7 +205,6 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 }
                 Ok(n) if n <= chunk.len() => {
                     self.rx.extend(&chunk[..n]);
-                    self.incomplete_since = None;
                     tokio::task::yield_now().await;
                 }
                 Ok(n) => {
@@ -744,7 +743,7 @@ mod wave5_serial_tests {
         let mut sa = SerialTransport::new(modem_a, "a", 256);
         let mut sb = SerialTransport::new(modem_b, "b", 256);
         sa.send(b"real valid frame").await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_millis(500), sb.recv())
+        let got = tokio::time::timeout(std::time::Duration::from_millis(4_000), sb.recv())
             .await
             .expect("valid frame delivered promptly despite bogus 60000 prefix")
             .unwrap()
@@ -763,7 +762,7 @@ mod wave5_serial_tests {
         let mut sa = SerialTransport::new(modem_a, "a", 256);
         let mut sb = SerialTransport::new(modem_b, "b", 256);
         sa.send(b"hello world").await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_millis(500), sb.recv())
+        let got = tokio::time::timeout(std::time::Duration::from_millis(4_000), sb.recv())
             .await
             .expect("under-MTU bogus prefix must not stall valid frames behind it")
             .unwrap()
@@ -778,7 +777,7 @@ mod wave5_serial_tests {
             sc.send(&[b'a' + i; 6]).await.unwrap();
         }
         for i in 0..5u8 {
-            let got = tokio::time::timeout(std::time::Duration::from_millis(500), sd.recv())
+            let got = tokio::time::timeout(std::time::Duration::from_millis(4_000), sd.recv())
                 .await
                 .expect("chain of valid frames behind bogus prefix delivered")
                 .unwrap()
@@ -838,17 +837,90 @@ mod wave9_serial_tests {
     }
 
     #[tokio::test]
-    async fn bogus_prefix_recovery_still_works_after_quiet_window() {
+    async fn bogus_prefix_recovery_still_works_after_bounded_age() {
         let (mut modem_a, modem_b) = fake_modem_pair();
         modem_a.write_all(&214u32.to_le_bytes()).unwrap();
         let mut sa = SerialTransport::new(modem_a, "a", 256);
         let mut sb = SerialTransport::new(modem_b, "b", 256);
         sa.send(b"ok-frame").await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_millis(700), sb.recv())
+        let got = tokio::time::timeout(std::time::Duration::from_millis(4_000), sb.recv())
             .await
-            .expect("bogus prefix resyncs within 700ms")
+            .expect("bogus prefix recovers within 4s")
             .unwrap()
             .unwrap();
         assert_eq!(got, b"ok-frame");
+    }
+}
+
+#[cfg(test)]
+mod wave10_serial_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offset4_crafted_inner_length_survives_partial_pause() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let mut payload = vec![0xAAu8; 200];
+        payload[0..4].copy_from_slice(&48u32.to_le_bytes());
+        payload[4..52].fill(0x55);
+        let mut wire = Vec::from(200u32.to_le_bytes());
+        wire.extend_from_slice(&payload);
+        modem_a.write_all(&wire[..56]).unwrap();
+        let early = tokio::time::timeout(std::time::Duration::from_millis(220), sb.recv()).await;
+        assert!(
+            early.is_err(),
+            "partial frame must not tear at 220ms, got {early:?}"
+        );
+        modem_a.write_all(&wire[56..]).unwrap();
+        let full = tokio::time::timeout(std::time::Duration::from_millis(1_000), sb.recv())
+            .await
+            .expect("full frame delivered after pause")
+            .unwrap()
+            .unwrap();
+        assert_eq!(full, payload);
+    }
+
+    #[tokio::test]
+    async fn bogus_under_mtu_prefix_with_trailing_noise_and_trickle_recovers_liveness() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        let mut prefix_and_valid = Vec::from(214u32.to_le_bytes());
+        prefix_and_valid.extend_from_slice(&11u32.to_le_bytes());
+        prefix_and_valid.extend_from_slice(b"hello world");
+        prefix_and_valid.push(0x55); // one trailing stray noise byte breaks chain-to-end
+        modem_a.write_all(&prefix_and_valid).unwrap();
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let t0 = std::time::Instant::now();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(4_000), sb.recv())
+            .await
+            .expect("bogus prefix with trailing noise must recover")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"hello world");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(4));
+
+        // Trickle of noise then post-noise valid frame: link must recover and deliver
+        // subsequent valid frames within bounded time (never stuck forever on bogus prefix).
+        let (mut m2, mb2) = fake_modem_pair();
+        m2.write_all(&214u32.to_le_bytes()).unwrap();
+        let mut sb2 = SerialTransport::new(mb2, "b2", 256);
+        for _ in 0..80 {
+            m2.write_all(&[0x77u8]).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mut sa2 = SerialTransport::new(m2, "a2", 256);
+        sa2.send(b"after noise").await.unwrap();
+
+        let collect = async {
+            loop {
+                if let Some(f) = sb2.recv().await.unwrap() {
+                    if f == b"after noise" {
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), collect)
+            .await
+            .expect("must deliver valid post-noise frame after resync");
     }
 }

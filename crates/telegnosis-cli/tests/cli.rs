@@ -1987,3 +1987,169 @@ fn udp_validation_rejects_mixed_address_families_and_accepts_same_family() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn config_rejects_unknown_fields_and_validates_new_options_and_conflict() {
+    let base = tmp_dir("cfg-deny-unknown");
+    std::fs::create_dir_all(&base).unwrap();
+    let write_cfg = |name: &str, mut v: serde_json::Value| {
+        v["dir"] = serde_json::Value::String(base.join("node").to_string_lossy().into_owned());
+        let p = base.join(name);
+        std::fs::write(&p, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        p
+    };
+    let valid = serde_json::json!({
+        "version": 1,
+        "transmission": {"allow_send": false, "max_attempts": 7},
+        "transports": {"l": {"kind": "lossy", "mtu": 256, "loss_pct": 0.2}},
+        "ai": {"enabled": false, "args": ["-u", "script.py"], "timeout_ms": 5000}
+    });
+    let p_ok = write_cfg("ok.json", valid.clone());
+    assert!(bin()
+        .args(["--config", p_ok.to_str().unwrap(), "config-validate"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    for (name, bad) in [
+        (
+            "typo1.json",
+            serde_json::json!({"version":1, "transmission":{"allowSend": true}}),
+        ),
+        (
+            "typo2.json",
+            serde_json::json!({"version":1, "transports":{"l":{"kind":"lossy","loss_pet":0.9}}}),
+        ),
+        (
+            "typo3.json",
+            serde_json::json!({"version":1, "ai":{"enabled":false, "unk":1}}),
+        ),
+        (
+            "max0.json",
+            serde_json::json!({"version":1, "transmission":{"max_attempts": 0}}),
+        ),
+        (
+            "to5.json",
+            serde_json::json!({"version":1, "ai":{"timeout_ms": 5}}),
+        ),
+        (
+            "tohi.json",
+            serde_json::json!({"version":1, "ai":{"timeout_ms": 200000}}),
+        ),
+    ] {
+        let pb = write_cfg(name, bad);
+        let out = bin()
+            .args(["--config", pb.to_str().unwrap(), "config-validate"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{name} should fail validation");
+    }
+
+    let out_conflict = bin()
+        .args([
+            "--config",
+            p_ok.to_str().unwrap(),
+            "config-validate",
+            "--config",
+            p_ok.to_str().unwrap(),
+            p_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_conflict.status.success(),
+        "duplicate --config or positional conflict must fail"
+    );
+
+    let out_pos_flag = bin()
+        .args([
+            "config-validate",
+            "--config",
+            p_ok.to_str().unwrap(),
+            p_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_pos_flag.status.success(),
+        "positional path with --config must conflict"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn ai_args_and_timeout_run_interpreter_without_multiword_program() {
+    let base = tmp_dir("ai-args-timeout");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b_path = write_udp_config(&dir_b, &b_local, "127.0.0.1:9", false);
+    let mut cfg_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
+    cfg_v["ai"] = serde_json::json!({
+        "enabled": true,
+        "program": "/bin/sh",
+        "args": ["-c", "cat >/dev/null; printf '{\"decision\":\"reply_draft\",\"text\":\"shell draft ok\"}\\n'"],
+        "timeout_ms": 5000,
+        "allow_transmission": false
+    });
+    std::fs::write(&cfg_b_path, serde_json::to_vec(&cfg_v).unwrap()).unwrap();
+    init_node_in(&cfg_b_path);
+    let pk_b: [u8; 32] = hex::decode(
+        std::fs::read_to_string(dir_b.join("node/identity.public"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+
+    let mut child = bin()
+        .args([
+            "--config",
+            &cfg_b_path,
+            "listen",
+            "--transport",
+            "satellite",
+            "--once",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let wire = telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Text,
+        telegnosis_protocol::build_text_payload("trigger shell"),
+        &telegnosis_protocol::Identity::generate(),
+        Some(pk_b),
+        0,
+        60_000,
+        1,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target: std::net::SocketAddr = b_local.parse().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        sock.send_to(&wire, target).unwrap();
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("shell draft ok"),
+        "expected AI draft via args script, stdout: {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

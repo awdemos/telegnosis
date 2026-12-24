@@ -1,11 +1,16 @@
 # AI stdio wire contract
 
 `StdioAiAdapter` spawns the configured `ai.program` executable once per inbound
-message (passing no extra arguments) with piped stdin and stdout. Stderr is
-redirected to `/dev/null` so verbose stderr logging cannot deadlock the child.
+message with piped stdin and stdout. `ai.program` must be a single executable path
+(e.g. a script with a `#!` shebang and execute permission, or a wrapper script; paths
+containing spaces work). Library default passes no extra arguments and uses a 10s
+timeout. CLI `listen` config supports `ai.args` (array of argument strings, up to 64
+strings of <=4096 bytes, e.g. `["/usr/bin/python3"]` or script args when `ai.program`
+is an interpreter) and `ai.timeout_ms` (integer in `10..=120000` ms; default 10000).
+Unknown fields anywhere in config JSON are rejected (`deny_unknown_fields`).
+Stderr is redirected to `/dev/null` so verbose stderr logging cannot deadlock the child.
 On Unix the adapter runs the child in its own process group and communicates over
-non-blocking pipes with an absolute deadline (`StdioAiAdapter` default 10s; the
-adapter timeout bounds a single call). On timeout or protocol error the process
+non-blocking pipes with an absolute deadline. On timeout or protocol error the process
 group is killed (`SIGKILL`) and the direct child reaped before returning an error.
 
 ## Request (one JSON line on child stdin, terminated by `\n`, then stdin closed)
