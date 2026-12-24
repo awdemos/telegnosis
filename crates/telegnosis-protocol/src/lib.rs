@@ -169,6 +169,10 @@ pub fn build_message(
         ));
     }
     let destination = dest.unwrap_or([0u8; 32]);
+    let expires_ms = now.saturating_add(ttl_ms);
+    if ttl_ms > 0 && expires_ms <= now {
+        return Err(ProtocolError::Malformed("expiry timestamp overflow"));
+    }
     let header = MessageHeader {
         version: PROTOCOL_VERSION,
         msg_type,
@@ -179,7 +183,7 @@ pub fn build_message(
         sender: identity.public,
         dest: destination,
         created_ms: now,
-        expires_ms: now.saturating_add(ttl_ms),
+        expires_ms,
         payload_len: payload.len() as u32,
     };
     let header_bytes = header.encode_header_bytes();

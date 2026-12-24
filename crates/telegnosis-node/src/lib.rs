@@ -46,7 +46,11 @@ const MAX_OUTBOX_ENTRIES: usize = 256;
 const MAX_OUTBOX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SENT_IDS: usize = 512;
 const RATE_WINDOW_MS: u64 = 60_000;
-const CLAIM_LEASE_MS: u64 = 120_000;
+const CLAIM_LEASE_MS: u64 = 15_000;
+const DEFAULT_INBOUND_RATE_PER_MINUTE: u32 = 240;
+const DEFAULT_INBOUND_BURST: u32 = 512;
+const MAX_OUTBOX_ENTRY_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+const CREATE_LOCK_TIMEOUT_MS: u64 = 10_000;
 const MAX_RETRY_BATCH_ENTRIES: usize = 4;
 const MAX_RETRY_BATCH_FRAMES: usize = 64;
 const MAX_STATE_FILE_BYTES: u64 = 24 * 1024 * 1024;
@@ -178,6 +182,14 @@ pub enum IngestOutcome {
     Duplicate(Vec<u8>),
 }
 
+fn entry_wire_expired(e: &OutboxEntry, now: u64) -> bool {
+    e.frames
+        .first()
+        .and_then(|f| decode_envelope(f).ok())
+        .map(|env| now >= env.header.expires_ms)
+        .unwrap_or(false)
+}
+
 fn entry_max_attempts(e: &OutboxEntry, node_default: u32) -> u32 {
     if e.max_attempts == 0 {
         node_default.max(1)
@@ -283,6 +295,11 @@ pub struct Node {
     reassembler: Reassembler,
     pub ack_rate_per_minute: u32,
     pub ack_burst: u32,
+    /// Max newly persisted inbound messages per minute per handle (0 = unlimited).
+    pub inbound_rate_per_minute: u32,
+    pub inbound_burst: u32,
+    inbound_tokens: f64,
+    inbound_last_ms: u64,
     ack_tokens: f64,
     ack_last_ms: u64,
     recent_reacks: std::collections::HashMap<[u8; 16], u64>,
@@ -317,8 +334,9 @@ impl Node {
         #[cfg(not(unix))]
         fs::create_dir_all(&dir)?;
         // Hold exclusive node.lock for the whole creation so concurrent `init` runs
-        // serialize and a loser never overwrites winner's public/state files.
-        let lock_file = open_and_lock_exclusive(&dir, 0)?;
+        // serialize and a loser never overwrites winner's public/state files. Bounded
+        // wait so `init` never blocks indefinitely on a wedged lock holder.
+        let lock_file = open_and_lock_exclusive(&dir, CREATE_LOCK_TIMEOUT_MS)?;
         let outcome = (|| -> Result<Self, NodeError> {
             let secret_path = dir.join("identity.secret");
             if secret_path.exists() || fs::symlink_metadata(&secret_path).is_ok() {
@@ -332,8 +350,16 @@ impl Node {
             let state_exists = state_p.exists() || fs::symlink_metadata(&state_p).is_ok();
             if pub_exists || state_exists {
                 // Self-heal leftover partial create ONLY when no secret exists (checked above)
-                // and state.json is missing or provably default-empty. Never wipe user data.
-                let state_empty = !state_p.exists() || provably_empty_state(&state_p);
+                // and state.json is provably default-empty (or missing alongside only a 0-byte
+                // identity.public). Never wipe a lone non-empty identity.public file.
+                let state_empty = if !state_exists {
+                    pub_exists
+                        && fs::metadata(&public_p)
+                            .map(|m| m.is_file() && m.len() == 0)
+                            .unwrap_or(false)
+                } else {
+                    provably_empty_state(&state_p)
+                };
                 if !state_empty {
                     let p = if pub_exists {
                         public_p.clone()
@@ -384,7 +410,7 @@ impl Node {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, NodeError> {
         let dir = dir.as_ref().to_path_buf();
         let secret_path = dir.join("identity.secret");
-        if !secret_path.exists() {
+        if fs::symlink_metadata(&secret_path).is_err() {
             return Err(NodeError::IdentityMissing(secret_path));
         }
         let mut secret_file = open_regular_nonblocking(&secret_path)?;
@@ -449,6 +475,10 @@ impl Node {
             reassembler: Reassembler::new(64),
             ack_rate_per_minute: DEFAULT_ACK_RATE_PER_MINUTE,
             ack_burst: DEFAULT_ACK_BURST,
+            inbound_rate_per_minute: DEFAULT_INBOUND_RATE_PER_MINUTE,
+            inbound_burst: DEFAULT_INBOUND_BURST,
+            inbound_tokens: DEFAULT_INBOUND_BURST as f64,
+            inbound_last_ms: now_ms(),
             ack_tokens: DEFAULT_ACK_BURST as f64,
             ack_last_ms: now_ms(),
             recent_reacks: std::collections::HashMap::new(),
@@ -720,6 +750,23 @@ impl Node {
         }
     }
 
+    fn allow_inbound(&mut self, now: u64) -> bool {
+        if self.inbound_rate_per_minute == 0 {
+            return true;
+        }
+        let burst = self.inbound_burst.max(1) as f64;
+        let elapsed_ms = now.saturating_sub(self.inbound_last_ms);
+        self.inbound_last_ms = now;
+        self.inbound_tokens = (self.inbound_tokens
+            + elapsed_ms as f64 * (self.inbound_rate_per_minute as f64 / RATE_WINDOW_MS as f64))
+            .min(burst);
+        if self.inbound_tokens < 1.0 {
+            return false;
+        }
+        self.inbound_tokens -= 1.0;
+        true
+    }
+
     fn rate_limited(&self, now: u64) -> bool {
         self.send_times
             .iter()
@@ -779,7 +826,7 @@ impl Node {
         sampler: SamplerKind,
         count: u32,
     ) -> Result<SendOutcome, NodeError> {
-        let payload = build_seed_payload(seed, sampler, count);
+        let payload = build_seed_payload(seed, sampler, count)?;
         self.send_payload(transport, to, MessageType::SeedAnnouncement, payload)
             .await
     }
@@ -830,7 +877,7 @@ impl Node {
             let msg_id_hex = hex::encode(msg.header.msg_id);
             // Broadcasts never get ARQ entries: they never request ACKs and cannot be ACKed.
             if !is_broadcast_dest {
-                node.evict_expired_outbox();
+                node.evict_expired_outbox(now);
                 let new_bytes: usize = frames.iter().map(|f| f.len()).sum();
                 if node.outbox.len() >= MAX_OUTBOX_ENTRIES
                     || node.outbox_frame_bytes().saturating_add(new_bytes) > MAX_OUTBOX_BYTES
@@ -1004,13 +1051,36 @@ impl Node {
         res
     }
 
-    fn evict_expired_outbox(&mut self) {
+    fn refresh_expired_outbox_flags(&mut self, now: u64) -> bool {
+        let mut changed = false;
         for e in &mut self.outbox {
-            if e.attempts >= entry_max_attempts(e, self.max_attempts) {
+            if !e.expired
+                && (e.attempts >= entry_max_attempts(e, self.max_attempts)
+                    || entry_wire_expired(e, now)
+                    || (e.created_ms != 0
+                        && now.saturating_sub(e.created_ms) > MAX_OUTBOX_ENTRY_AGE_MS))
+            {
                 e.expired = true;
+                changed = true;
             }
         }
+        changed
+    }
+
+    fn evict_expired_outbox(&mut self, now: u64) {
+        self.refresh_expired_outbox_flags(now);
         self.outbox.retain(|e| !e.expired);
+    }
+
+    /// Remove all pending outbox entries (operator maintenance command). Returns count removed.
+    pub fn clear_outbox(&mut self) -> Result<usize, NodeError> {
+        let removed = self.with_transaction(|node| {
+            let n = node.outbox.len();
+            node.outbox.clear();
+            Ok((n, n > 0))
+        })?;
+        self.owned_claims.clear();
+        Ok(removed)
     }
 
     fn outbox_frame_bytes(&self) -> usize {
@@ -1023,6 +1093,7 @@ impl Node {
     fn is_entry_due(&self, e: &OutboxEntry, now: u64, exclude_id: Option<&str>) -> bool {
         if e.expired
             || e.frames.is_empty()
+            || entry_wire_expired(e, now)
             || e.attempts >= entry_max_attempts(e, self.max_attempts)
             || e.next_retry_ms > now
         {
@@ -1058,6 +1129,8 @@ impl Node {
     ) -> Result<usize, NodeError> {
         let batch = self.with_transaction(|node| {
             let now = now_ms();
+            let len_before = node.outbox.len();
+            let flags_changed = node.refresh_expired_outbox_flags(now);
             let mut due = Vec::new();
             let mut batch_frames = 0usize;
             for idx in 0..node.outbox.len() {
@@ -1078,7 +1151,7 @@ impl Node {
                 e.claim_until_ms = now.saturating_add(CLAIM_LEASE_MS);
                 due.push((e.msg_id_hex.clone(), token, e.frames.clone()));
             }
-            let persist = !due.is_empty();
+            let persist = !due.is_empty() || flags_changed || node.outbox.len() != len_before;
             Ok((due, persist))
         })?;
 
@@ -1236,6 +1309,11 @@ impl Node {
             if node.replay.contains(&scoped_key) {
                 return Ok((false, false));
             }
+            if !node.allow_inbound(now) {
+                return Err(NodeError::RateLimited {
+                    limit: node.inbound_rate_per_minute,
+                });
+            }
             if inner_header.msg_type == MessageType::Ack {
                 let (acked_id, status) = parse_ack(&inner_payload)?;
                 let ack_hex = hex::encode(acked_id);
@@ -1388,8 +1466,9 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK prevents blocking in open(2) on FIFOs/special files; is_file() then rejects them.
-        opts.custom_flags(libc::O_NONBLOCK);
+        // O_NONBLOCK prevents blocking in open(2) on FIFOs; O_NOFOLLOW refuses symlinks;
+        // is_file() then rejects non-regular files.
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
@@ -1407,12 +1486,24 @@ fn open_and_lock_exclusive(dir: &Path, timeout_ms: u64) -> std::io::Result<File>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .mode(0o600);
     }
     let file = opts.open(dir.join("node.lock"))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "node.lock is not a regular file",
+        ));
+    }
     if timeout_ms == 0 {
-        // Fair kernel-queued blocking lock (flock) avoids try_lock sleep starvation.
-        file.lock()?;
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "node.lock is currently held by another process",
+            ),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
         return Ok(file);
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);

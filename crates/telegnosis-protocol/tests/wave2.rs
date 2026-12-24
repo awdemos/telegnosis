@@ -149,7 +149,7 @@ fn canonical_payload_schema_rules() {
     assert!(validate_payload_schema(MessageType::Beacon, &beacon_long).is_err());
     assert!(parse_beacon(&beacon_long).is_err());
 
-    let s30 = build_seed_payload(&seed, SamplerKind::RuleOfThirds, 1);
+    let s30 = build_seed_payload(&seed, SamplerKind::RuleOfThirds, 1).unwrap();
     assert_eq!(s30.len(), 30);
     assert!(validate_payload_schema(MessageType::SeedAnnouncement, &s30).is_ok());
     assert!(validate_payload_schema(MessageType::SeedAnnouncement, &s30[..29]).is_ok());

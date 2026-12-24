@@ -116,7 +116,7 @@ See `docs/ai-stdio.md` for the wire contract.
 - `telegnosis listen` prints `(link closed)` and exits with a NON-ZERO status when the link closes or reports `TransportError::Closed` (so supervisors distinguish an unplugged/failed link from an operator stop). Ctrl-C (`SIGINT`) releases claim leases and exits with status 0.
 - Errors during `recv` print `(recv error: ...)` and back off (50ms..5s) for non-`once` listeners; rejected inbound frames are coalesced into `(rejected N frame(s), last: ...)` summaries (at most ~2 log lines/sec during floods) and are not stored in the inbox.
 - Direct messages carry `FLAG_ACK_REQUESTED`. If the receiver already accepted a message and sees its ARQ retransmission (e.g. first ACK was lost), it re-sends an ACK without inserting a second inbox entry. Only non-broadcast `status = 0` ACKs signed by the original recipient clear outbox entries.
-- Outbox backoff is `base_backoff_ms * 2^min(attempts, 8)` (default base 1000 ms, 4 attempts maximum). After the last attempt an entry is marked `expired` and kept in `outbox` rather than silently dropped.
+- Outbox backoff is `base_backoff_ms * 2^min(attempts, 8)` (default base 1000 ms, 4 attempts maximum). Entries reaching `max_attempts`, whose wire envelope `expires_ms` has passed, or older than 24 hours are marked `expired` during retries even if `transport_label` has since changed (outbox entries only retry over a matching `transport_label`). Expired entries remain visible for inspection until the next new direct send evicts them before its capacity check. Run `telegnosis outbox clear` (with `--config` or `--dir` selecting the node) to manually remove all pending outbox entries. Retry claim leases last 15s so a crashed listener's claims recover within 15s.
 ## Automatic ACK budget (`transmission.ack_rate_per_minute` and `ack_burst`)
 
 By default `ack_rate_per_minute` and `ack_burst` are omitted (`null`) and derived
@@ -124,6 +124,10 @@ from `transmission.rate_limit_per_minute` so ACKs keep up with configured sender
 rates: `ack_rate = max(90, 2 * rate_limit_per_minute)` and `ack_burst = max(8, rate_limit_per_minute / 6)`.
 Set `transmission.ack_rate_per_minute` or `transmission.ack_burst` explicitly to
 override (set `ack_rate_per_minute: 0` to disable automatic ACKs on this node).
+
+## Inbound persistence budget (`transmission.inbound_rate_per_minute` and `inbound_burst`)
+
+Each newly persisted inbound message writes `state.json` atomically. To bound disk/fsync load from a remote flood of valid signed messages, `Node::ingest_inbound` applies an in-memory token bucket on completed non-duplicate messages (default 240 messages/minute, burst 512 per handle, 0 rate = unlimited). Duplicates do not consume budget. Over-budget messages return `RateLimited` before persistence; senders using ARQ retransmit later. Configure with `transmission.inbound_rate_per_minute` and `transmission.inbound_burst` in `listen`.
 
 
 Run `telegnosis pubkey` with `--config`/`--dir` to print the node's public key and fingerprint directly from the identity (works even if `identity.public` was not written after a crash and never writes to the directory).

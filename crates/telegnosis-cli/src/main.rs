@@ -69,6 +69,10 @@ pub struct TransmissionCfg {
     pub ack_rate_per_minute: Option<u32>,
     #[serde(default)]
     pub ack_burst: Option<u32>,
+    #[serde(default)]
+    pub inbound_rate_per_minute: Option<u32>,
+    #[serde(default)]
+    pub inbound_burst: Option<u32>,
 }
 impl Default for TransmissionCfg {
     fn default() -> Self {
@@ -79,6 +83,8 @@ impl Default for TransmissionCfg {
             duty_cycle_pct: 0,
             ack_rate_per_minute: None,
             ack_burst: None,
+            inbound_rate_per_minute: None,
+            inbound_burst: None,
         }
     }
 }
@@ -416,6 +422,7 @@ enum PeersSubcommands {
 #[derive(Subcommand, Debug, Clone)]
 enum OutboxSubcommands {
     List,
+    Clear,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -438,7 +445,7 @@ fn node_dir_from_config(cfg: &Config, cli_override: Option<&str>) -> PathBuf {
 
 fn load_node(cfg: &Config, cli_override: Option<&str>) -> Result<Node> {
     let dir = node_dir_from_config(cfg, cli_override);
-    if !Path::new(&dir).join("identity.secret").exists() {
+    if std::fs::symlink_metadata(Path::new(&dir).join("identity.secret")).is_err() {
         bail!(
             "no identity at {} — run `telegnosis init` first",
             dir.display()
@@ -510,7 +517,13 @@ fn cmd_init(cli: &Cli) -> Result<()> {
     tprintln!("  public key:  {}", hex::encode(node.identity().public));
     tprintln!("  fingerprint: {}", node.fingerprint_hex());
     tprintln!();
-    tprintln!("Next: run `telegnosis peers list` to see known peers, `telegnosis listen --transport loopback` to watch.");
+    if let Some(d) = cli.dir.as_deref() {
+        tprintln!("Next: run `telegnosis --dir {d} peers list` to see known peers.");
+    } else {
+        tprintln!(
+            "Next: run `telegnosis peers list` to see known peers, `telegnosis listen --transport loopback` to watch."
+        );
+    }
     Ok(())
 }
 
@@ -595,7 +608,7 @@ fn cmd_seed_generate() -> Result<()> {
     let cy = rand::random::<f64>() * 0.2 - 0.1;
     let level = 0.2 + rand::random::<f64>() * 1.8;
     let s = Seed::new(cx, cy, level)?;
-    tprintln!("seed:    {}", s.to_compact_string());
+    tprintln!("seed:    {}", s.to_exact_string());
     tprintln!("bytes:   {}", hex::encode(s.to_bytes()));
     tprintln!("cx:      {}", s.cx);
     tprintln!("cy:      {}", s.cy);
@@ -913,6 +926,12 @@ async fn cmd_listen(cli: &Cli, transport_name: &str, once: bool) -> Result<()> {
         .transmission
         .ack_burst
         .unwrap_or_else(|| 4u32.max(cfg.transmission.rate_limit_per_minute / 6).max(8));
+    if let Some(v) = cfg.transmission.inbound_rate_per_minute {
+        node.inbound_rate_per_minute = v;
+    }
+    if let Some(v) = cfg.transmission.inbound_burst {
+        node.inbound_burst = v;
+    }
 
     // AI adapter (disabled by default).
     let mut ai: Option<telegnosis_ai::StdioAiAdapter> = None;
@@ -1240,7 +1259,7 @@ fn print_message(bytes: &[u8]) -> Result<()> {
 }
 
 fn cmd_peers_list(cli: &Cli) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+    let cfg = load_config_or_default(cli)?;
     let node = load_node(&cfg, cli.dir.as_deref())?;
     if node.peers.is_empty() {
         tprintln!("(no peers known)");
@@ -1265,7 +1284,7 @@ fn cmd_peers_list(cli: &Cli) -> Result<()> {
 }
 
 fn cmd_outbox_list(cli: &Cli) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+    let cfg = load_config_or_default(cli)?;
     let node = load_node(&cfg, cli.dir.as_deref())?;
     if node.outbox.is_empty() {
         tprintln!("(outbox empty)");
@@ -1296,8 +1315,16 @@ fn cmd_outbox_list(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn cmd_outbox_clear(cli: &Cli) -> Result<()> {
+    let cfg = load_config_or_default(cli)?;
+    let mut node = load_node(&cfg, cli.dir.as_deref())?;
+    let removed = node.clear_outbox()?;
+    tprintln!("outbox cleared ({removed} entries removed)");
+    Ok(())
+}
+
 fn cmd_messages_list(cli: &Cli) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+    let cfg = load_config_or_default(cli)?;
     let node = load_node(&cfg, cli.dir.as_deref())?;
     if node.inbox.is_empty() {
         tprintln!("(inbox empty)");
@@ -1329,7 +1356,7 @@ fn cmd_messages_list(cli: &Cli) -> Result<()> {
 }
 
 fn cmd_messages_show(cli: &Cli, id: &str) -> Result<()> {
-    let cfg = Config::load(cli.config.as_deref())?;
+    let cfg = load_config_or_default(cli)?;
     let node = load_node(&cfg, cli.dir.as_deref())?;
     let target = id.to_lowercase();
     for e in &node.inbox {
@@ -1406,7 +1433,7 @@ async fn cmd_self_test() -> Result<()> {
         "signed envelope validates"
     );
 
-    let ann_payload = build_seed_payload(&seed, SamplerKind::VogelSpiral, 16);
+    let ann_payload = build_seed_payload(&seed, SamplerKind::VogelSpiral, 16)?;
     let msg2 = telegnosis_protocol::build_message(
         MessageType::SeedAnnouncement,
         ann_payload,
@@ -1681,6 +1708,7 @@ async fn main() -> Result<()> {
         Commands::OutboxList => cmd_outbox_list(&cli),
         Commands::Outbox { command } => match command {
             OutboxSubcommands::List => cmd_outbox_list(&cli),
+            OutboxSubcommands::Clear => cmd_outbox_clear(&cli),
         },
         Commands::Messages { command } => match command {
             MessagesSubcommands::List => cmd_messages_list(&cli),

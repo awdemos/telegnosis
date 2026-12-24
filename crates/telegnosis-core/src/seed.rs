@@ -27,14 +27,26 @@ impl Seed {
         if !(Self::MIN_LEVEL..=Self::MAX_LEVEL).contains(&level) {
             return Err(SeedError::LevelOutOfRange { level });
         }
-        Ok(Self { cx, cy, level })
+        Ok(Self {
+            cx: canon_zero(cx),
+            cy: canon_zero(cy),
+            level,
+        })
     }
 
-    /// Canonical 24-byte serialization (little-endian f64 triple).
+    /// True when `cx`, `cy`, and `level` satisfy `Seed::new` invariants.
+    pub fn is_valid(&self) -> bool {
+        self.cx.is_finite()
+            && self.cy.is_finite()
+            && self.level.is_finite()
+            && (Self::MIN_LEVEL..=Self::MAX_LEVEL).contains(&self.level)
+    }
+
+    /// Canonical 24-byte serialization (little-endian f64 triple, `-0.0` normalized).
     pub fn to_bytes(&self) -> [u8; 24] {
         let mut out = [0u8; 24];
-        out[0..8].copy_from_slice(&self.cx.to_le_bytes());
-        out[8..16].copy_from_slice(&self.cy.to_le_bytes());
+        out[0..8].copy_from_slice(&canon_zero(self.cx).to_le_bytes());
+        out[8..16].copy_from_slice(&canon_zero(self.cy).to_le_bytes());
         out[16..24].copy_from_slice(&self.level.to_le_bytes());
         out
     }
@@ -46,9 +58,24 @@ impl Seed {
         Self::new(cx, cy, level)
     }
 
-    /// Compact human string `cx,cy,level`.
+    /// Compact 6-decimal display string `cx,cy,level` (lossy for general f64 values).
     pub fn to_compact_string(&self) -> String {
-        format!("{:.6},{:.6},{:.6}", self.cx, self.cy, self.level)
+        format!(
+            "{:.6},{:.6},{:.6}",
+            canon_zero(self.cx),
+            canon_zero(self.cy),
+            self.level
+        )
+    }
+
+    /// Exact round-trip decimal string `cx,cy,level` (`f64` shortest exact representation).
+    pub fn to_exact_string(&self) -> String {
+        format!(
+            "{},{},{}",
+            canon_zero(self.cx),
+            canon_zero(self.cy),
+            self.level
+        )
     }
 
     pub fn from_compact_string(s: &str) -> Result<Self, SeedError> {
@@ -60,6 +87,14 @@ impl Seed {
         let cy: f64 = parts[1].trim().parse().map_err(|_| SeedError::BadFormat)?;
         let level: f64 = parts[2].trim().parse().map_err(|_| SeedError::BadFormat)?;
         Self::new(cx, cy, level)
+    }
+}
+
+fn canon_zero(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
     }
 }
 

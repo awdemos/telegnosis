@@ -54,13 +54,20 @@ pub fn parse_beacon(payload: &[u8]) -> ProtocolResult<ParsedBeacon> {
 // = 24 + 1 + 4 + 1 = 30 bytes
 pub const SEED_PAYLOAD_LEN: usize = 24 + 1 + 4 + 1;
 
-pub fn build_seed_payload(seed: &Seed, sampler: SamplerKind, count: u32) -> Vec<u8> {
+pub fn build_seed_payload(
+    seed: &Seed,
+    sampler: SamplerKind,
+    count: u32,
+) -> ProtocolResult<Vec<u8>> {
+    if !seed.is_valid() {
+        return Err(ProtocolError::Malformed("invalid seed parameters"));
+    }
     let mut out = Vec::with_capacity(SEED_PAYLOAD_LEN);
     out.extend_from_slice(&seed.to_bytes());
     out.push(sampler_u8(sampler));
     out.extend_from_slice(&count.to_le_bytes());
     out.push(0); // reserved
-    out
+    Ok(out)
 }
 
 pub struct ParsedSeedAnnouncement {
@@ -109,13 +116,26 @@ pub fn sampler_from_u8(v: u8) -> ProtocolResult<SamplerKind> {
 
 // Readout payload layout:
 //   seed 24 bytes | sampler u8 | count u32 LE | quantized blob (count bytes)
-pub fn build_readout_payload(seed: &Seed, sampler: SamplerKind, quantized: &[u8]) -> Vec<u8> {
+pub fn build_readout_payload(
+    seed: &Seed,
+    sampler: SamplerKind,
+    quantized: &[u8],
+) -> ProtocolResult<Vec<u8>> {
+    if !seed.is_valid() {
+        return Err(ProtocolError::Malformed("invalid seed parameters"));
+    }
+    if quantized.len() > MAX_PAYLOAD_LEN - 29 {
+        return Err(ProtocolError::PayloadTooLarge(
+            29 + quantized.len(),
+            MAX_PAYLOAD_LEN,
+        ));
+    }
     let mut out = Vec::with_capacity(24 + 1 + 4 + quantized.len());
     out.extend_from_slice(&seed.to_bytes());
     out.push(sampler_u8(sampler));
     out.extend_from_slice(&(quantized.len() as u32).to_le_bytes());
     out.extend_from_slice(quantized);
-    out
+    Ok(out)
 }
 
 pub struct ParsedReadout {
@@ -218,7 +238,15 @@ pub fn validate_payload_schema(
         ));
     }
     match msg_type {
-        MessageType::Beacon | MessageType::Capability => parse_beacon(payload).map(|_| ()),
+        MessageType::Beacon | MessageType::Capability => {
+            parse_beacon(payload)?;
+            if payload[BEACON_MAGIC_INDEX] != crate::message::PROTOCOL_VERSION {
+                return Err(ProtocolError::Malformed(
+                    "unsupported beacon payload version",
+                ));
+            }
+            Ok(())
+        }
         MessageType::Text => parse_text(payload).map(|_| ()),
         MessageType::SeedAnnouncement => {
             parse_seed_announcement(payload)?;

@@ -14,7 +14,7 @@ An FNS hidden-layer seed is exactly three `f64` values serialized in little-endi
 | 8..16  | cy    | f64 LE | any finite value    |
 | 16..24 | level | f64 LE | 0.001 ≤ level ≤ 16.0 |
 
-Total: 24 bytes. Wire `sampler_u8` values are `1 = cartesian-grid`, `2 = rule-of-thirds`, `3 = vogel-spiral`, `4 = harmonic-tripod` (distinct from digest discriminants 0..3). See `telegnosis-core`. `to_compact_string()` renders `{cx:.6},{cy:.6},{level:.6}`; parse via `from_compact_string` (trim, split by `,`).
+Total: 24 bytes. Wire `sampler_u8` values are `1 = cartesian-grid`, `2 = rule-of-thirds`, `3 = vogel-spiral`, `4 = harmonic-tripod` (distinct from digest discriminants 0..3). See `telegnosis-core`. `to_compact_string()` renders lossy 6-decimal `{cx:.6},{cy:.6},{level:.6}`; parse via `from_compact_string` (trim, split by `,`). `to_exact_string()` renders shortest round-trip f64 decimals (used by CLI `seed generate` for its `seed:` line so copy-paste preserves exact bytes/digest). `-0.0` is canonicalized to `0.0` in `Seed::new`, `to_bytes()`, and both string formats. `build_seed_payload` and `build_readout_payload` return `ProtocolResult<Vec<u8>>` and reject non-finite or out-of-range seeds (and readout quantized blobs exceeding `MAX_PAYLOAD_LEN - 29`).
 **Not** an encoding of a complete trained model — see threat model / limitations.
 
 ## 2. Samplers & synthesis
@@ -113,7 +113,7 @@ Implemented in `telegnosis-protocol::fragment` and orchestrated by `telegnosis-n
 - `created_ms < expires_ms` (internal header consistency; no mandatory wall-clock future-skew check on `created_ms` for DTN nodes without synced clocks)
 - `validate_received` enforces plaintext `msg_type` payload schema for non-fragment, non-encrypted envelopes (outer fragments and `FLAG_ENCRYPTED` ciphertext envelopes are validated after reassembly/decryption), scopes `ReplayGuard` keys by `scoped_msg_key(sender, msg_id)`, and inserts into replay guard only after all checks pass
 - expires_ms != 0 and expires_ms > now (reject expired, including exact boundary `expires_ms == now`)
-- payload conforms to canonical `msg_type` schema (`validate_payload_schema`: Beacon exact 23B; SeedAnnouncement 29B legacy or 30B with reserved byte 29 == 0 and no extra trailing bytes; Ack exact 17B; Readout exact 29+count with non-overflowing arithmetic; AI u16 LE length + valid UTF-8)
+- payload conforms to canonical `msg_type` schema (`validate_payload_schema`: Beacon exact 23B with payload `protocol_version` byte == `PROTOCOL_VERSION` (1); SeedAnnouncement 29B legacy or 30B with reserved byte 29 == 0 and no extra trailing bytes; Ack exact 17B; Readout exact 29+count with non-overflowing arithmetic; AI u16 LE length + valid UTF-8)
 - on `telegnosis-node`, remaining validity `expires_ms - now` must not exceed `max_accepted_ttl_ms` (default 24h, `Node.max_accepted_ttl_ms`) so accepted messages cannot carry arbitrarily long replay horizons
 - seen not in replay guard
 - sampler_u8 known, seed bytes finite, level in range
