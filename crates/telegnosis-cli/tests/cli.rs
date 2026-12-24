@@ -1849,3 +1849,106 @@ fn listen_with_slow_ai_never_blocks_sigint_or_inbound_acks() {
         "SIGINT must stop listener within 3s despite slow AI"
     );
 }
+
+#[test]
+fn read_only_commands_work_with_dir_and_no_config_and_outbox_clear() {
+    let base = tmp_dir("ro-noconfig-outbox-clear");
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let env_bin = |args: &[&str]| {
+        bin()
+            .current_dir(&base)
+            .env("HOME", &home)
+            .env_remove("TELEGNOSIS_LINK_CONFIG")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(env_bin(&["--dir", "nA", "init"]).status.success());
+    for sub in [
+        &["--dir", "nA", "peers", "list"][..],
+        &["--dir", "nA", "messages", "list"][..],
+        &["--dir", "nA", "outbox", "list"][..],
+        &["--dir", "nA", "peers-list"][..],
+        &["--dir", "nA", "messages-list"][..],
+        &["--dir", "nA", "outbox-list"][..],
+        &["--dir", "nA", "pubkey"][..],
+    ] {
+        let out = env_bin(sub);
+        assert!(
+            out.status.success(),
+            "command {sub:?} failed without config: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Populate a real outbox over UDP (send_to succeeds even with no peer listening).
+    let dir_b = base.join("send-node");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    // validation rejects local port 0, so pick a free fixed local port.
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let local_addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b = write_udp_config(&dir_b, &local_addr, "127.0.0.1:9", true);
+    init_node_in(&cfg_b);
+    let to_pk = hex::encode(telegnosis_protocol::Identity::generate().public);
+    let to_s = to_pk.as_str();
+    let cfg_s = cfg_b.as_str();
+    let send = bin()
+        .args([
+            "--config",
+            cfg_s,
+            "send-text",
+            "--to",
+            to_s,
+            "queued",
+            "--transport",
+            "satellite",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        send.status.success(),
+        "send-text failed: {}",
+        String::from_utf8_lossy(&send.stderr)
+    );
+    let listed = bin()
+        .args(["--config", cfg_s, "outbox", "list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("next_retry"));
+
+    let cleared = bin()
+        .args(["--config", cfg_s, "outbox", "clear"])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success());
+    let listed2 = bin()
+        .args(["--config", cfg_s, "outbox", "list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&listed2.stdout).contains("(outbox empty)"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn seed_generate_printed_seed_line_roundtrips_exact_bytes() {
+    let out = bin().arg("seed-generate").output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let seed_str = stdout
+        .lines()
+        .find(|l| l.starts_with("seed:"))
+        .unwrap()
+        .trim_start_matches("seed:")
+        .trim();
+    let bytes_hex = stdout
+        .lines()
+        .find(|l| l.starts_with("bytes:"))
+        .unwrap()
+        .trim_start_matches("bytes:")
+        .trim();
+    let parsed = telegnosis_core::seed::Seed::from_compact_string(seed_str).unwrap();
+    assert_eq!(hex::encode(parsed.to_bytes()), bytes_hex);
+}
