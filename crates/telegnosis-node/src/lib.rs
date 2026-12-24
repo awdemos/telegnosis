@@ -46,7 +46,8 @@ const MAX_OUTBOX_ENTRIES: usize = 256;
 const MAX_OUTBOX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SENT_IDS: usize = 512;
 const RATE_WINDOW_MS: u64 = 60_000;
-const CLAIM_LEASE_MS: u64 = 15_000;
+const CLAIM_LEASE_MS: u64 = 30_000;
+const RETRY_PHASE2_BUDGET_MS: u64 = 5_000;
 const DEFAULT_INBOUND_RATE_PER_MINUTE: u32 = 240;
 const DEFAULT_INBOUND_BURST: u32 = 512;
 const MAX_OUTBOX_ENTRY_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -854,8 +855,9 @@ impl Node {
                 });
             }
             let is_broadcast_dest = dest == [0u8; 32];
+            let is_ack_type = msg_type == MessageType::Ack;
             let (seq, _reserved_new) = node.alloc_seq_local();
-            let flags = if is_broadcast_dest {
+            let flags = if is_broadcast_dest || is_ack_type {
                 0
             } else {
                 FLAG_ACK_REQUESTED
@@ -875,8 +877,9 @@ impl Node {
             let frames = build_frames_for_budget(&msg, &wire, budget, &node.identity)?;
 
             let msg_id_hex = hex::encode(msg.header.msg_id);
-            // Broadcasts never get ARQ entries: they never request ACKs and cannot be ACKed.
-            if !is_broadcast_dest {
+            // Broadcasts and Ack envelopes never get ARQ entries (neither is ACKed by
+            // compliant receivers, so ARQ boxing them would guarantee futile retries).
+            if !is_broadcast_dest && !is_ack_type {
                 node.evict_expired_outbox(now);
                 let new_bytes: usize = frames.iter().map(|f| f.len()).sum();
                 if node.outbox.len() >= MAX_OUTBOX_ENTRIES
@@ -921,7 +924,7 @@ impl Node {
 
         // Phase 2: send OUR initial frames first (never delayed behind an outbox backlog,
         // and RateLimited/OutboxFull above returned before any wire emission).
-        let (sent, error) = send_frames(transport, &frames).await;
+        let (sent, error) = send_frames(transport, &frames, None).await;
 
         // Best-effort small retry batch for OLDER due entries after our send succeeded.
         if error.is_none() {
@@ -1169,13 +1172,15 @@ impl Node {
             std::collections::HashMap::with_capacity(batch.len());
         let mut consecutive_failures = 0usize;
         let batch_started = std::time::Instant::now();
+        let batch_send_deadline =
+            batch_started + std::time::Duration::from_millis(RETRY_PHASE2_BUDGET_MS);
         for (idx, (_id_hex, token, frames)) in batch.iter().enumerate() {
             // At most ~1.5s serial write deadline per entry, and stop starting new entries once
             // the batch has run >=500ms so jammed links never stall listen retries for seconds.
             if idx > 0 && batch_started.elapsed() >= std::time::Duration::from_millis(500) {
                 break;
             }
-            let (sent, err) = send_frames(transport, frames).await;
+            let (sent, err) = send_frames(transport, frames, Some(batch_send_deadline)).await;
             if sent == 0 && err.is_some() {
                 consecutive_failures += 1;
             } else {
@@ -1206,7 +1211,9 @@ impl Node {
                         e.last_error = err.clone();
                         e.next_retry_ms =
                             now.saturating_add(backoff_ms(node.base_backoff_ms, e.attempts));
-                        e.expired = e.attempts >= entry_max_attempts(e, node.max_attempts);
+                        e.expired = e.expired
+                            || e.attempts >= entry_max_attempts(e, node.max_attempts)
+                            || entry_wire_expired(e, now);
                     } else {
                         // Unprocessed due to circuit break: defer retry modestly without consuming an attempt.
                         e.next_retry_ms =
@@ -1309,11 +1316,6 @@ impl Node {
             if node.replay.contains(&scoped_key) {
                 return Ok((false, false));
             }
-            if !node.allow_inbound(now) {
-                return Err(NodeError::RateLimited {
-                    limit: node.inbound_rate_per_minute,
-                });
-            }
             if inner_header.msg_type == MessageType::Ack {
                 let (acked_id, status) = parse_ack(&inner_payload)?;
                 let ack_hex = hex::encode(acked_id);
@@ -1340,6 +1342,11 @@ impl Node {
                     return Err(NodeError::UnknownAck);
                 }
                 node.outbox.retain(|e| e.msg_id_hex != ack_hex);
+            }
+            if !node.allow_inbound(now) {
+                return Err(NodeError::RateLimited {
+                    limit: node.inbound_rate_per_minute,
+                });
             }
             node.replay.check(scoped_key, now)?;
             let sender = inner_header.sender;
@@ -1432,9 +1439,16 @@ fn build_frames_for_budget(
 async fn send_frames<T: Transport>(
     transport: &mut T,
     frames: &[Vec<u8>],
+    deadline: Option<std::time::Instant>,
 ) -> (usize, Option<String>) {
     let mut sent = 0;
     for frame in frames {
+        if deadline
+            .map(|d| std::time::Instant::now() >= d)
+            .unwrap_or(false)
+        {
+            return (sent, Some("retry batch send budget reached".to_string()));
+        }
         match transport.send(frame).await {
             Ok(()) => sent += 1,
             Err(e) => return (sent, Some(e.to_string())),

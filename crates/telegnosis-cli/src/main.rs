@@ -252,9 +252,17 @@ impl Config {
                             }
                             _ => {}
                         }
+                        let lp = l.parse::<std::net::SocketAddr>().ok();
                         match p.parse::<std::net::SocketAddr>() {
                             Ok(addr) if addr.port() == 0 => {
                                 errs.push(format!("transport {name}: peer port must not be 0"))
+                            }
+                            Ok(addr)
+                                if lp.map(|la| la.is_ipv4() != addr.is_ipv4()).unwrap_or(false) =>
+                            {
+                                errs.push(format!(
+                                    "transport {name}: local '{l}' and peer '{p}' must use the same IP address family"
+                                ))
                             }
                             Err(_) => {
                                 errs.push(format!("transport {name}: invalid peer addr '{p}'"))
@@ -717,29 +725,18 @@ async fn open_transport_inner(
             })
         }
         "lossy" => {
-            let mut config = LossyConfig::mild();
-            if let Some(v) = t.latency_ms {
-                config.latency_ms = v;
-            }
-            if let Some(v) = t.jitter_ms {
-                config.jitter_ms = v;
-            }
-            if let Some(v) = t.loss_pct {
-                config.loss_pct = v;
-            }
-            if let Some(v) = t.duplicate_pct {
-                config.duplicate_pct = v;
-            }
-            if let Some(v) = t.corrupt_pct {
-                config.corrupt_pct = v;
-            }
-            if let Some(v) = t.reorder_pct {
-                config.reorder_pct = v;
-            }
-            config.mtu = t.mtu;
-            if let Some(v) = t.seed {
-                config.seed = v;
-            }
+            // Explicit config values only: unspecified impairments default to 0 (no surprise
+            // corruption/reorder inherited from `mild()` when setting just `loss_pct`).
+            let config = LossyConfig {
+                latency_ms: t.latency_ms.unwrap_or(0),
+                jitter_ms: t.jitter_ms.unwrap_or(0),
+                loss_pct: t.loss_pct.unwrap_or(0.0),
+                duplicate_pct: t.duplicate_pct.unwrap_or(0.0),
+                corrupt_pct: t.corrupt_pct.unwrap_or(0.0),
+                reorder_pct: t.reorder_pct.unwrap_or(0.0),
+                mtu: t.mtu,
+                seed: t.seed.unwrap_or(0xF1C7E41),
+            };
             let (a, b) = lossy_pair("cli-local", "cli-peer", config);
             Ok(TransportKind::Lossy {
                 local: a,

@@ -22,11 +22,14 @@ pub trait SerialIo: Send {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
 }
 
+const INCOMPLETE_RESYNC_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub struct SerialTransport<S: SerialIo> {
     io: S,
     name: String,
     mtu: usize,
     rx: VecDeque<u8>,
+    incomplete_since: Option<std::time::Instant>,
 }
 
 impl<S: SerialIo> SerialTransport<S> {
@@ -36,6 +39,7 @@ impl<S: SerialIo> SerialTransport<S> {
             name: name.to_string(),
             mtu,
             rx: VecDeque::new(),
+            incomplete_since: None,
         }
     }
 
@@ -72,12 +76,24 @@ impl<S: SerialIo> SerialTransport<S> {
             let Some(len) = self.len_at(pos) else {
                 return false;
             };
-            if len > self.effective_max_len() || pos + 4 + len > self.rx.len() {
+            if len == 0 || len > self.effective_max_len() || pos + 4 + len > self.rx.len() {
                 return false;
             }
             pos += 4 + len;
             steps += 1;
         }
+    }
+
+    /// Recover a 4-byte bogus length header immediately followed by a complete valid
+    /// frame chain to buffer end. Never skips arbitrary interior offsets.
+    fn resync_after_incomplete_prefix(&mut self) -> bool {
+        if let Some(l4) = self.len_at(4) {
+            if l4 > 0 && l4 <= self.effective_max_len() && self.is_valid_chain_to_end(4) {
+                self.rx.drain(..4);
+                return true;
+            }
+        }
+        false
     }
 
     /// Find a plausible offset in the buffer that forms complete length-prefixed
@@ -142,6 +158,7 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 let len =
                     u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]) as usize;
                 if len > self.effective_max_len() {
+                    self.incomplete_since = None;
                     if popped == 0 && self.resync_to_chain() {
                         continue;
                     }
@@ -149,14 +166,29 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                     popped += 1;
                     continue;
                 }
+                if len == 0 {
+                    let _ = self.rx.pop_front();
+                    popped += 1;
+                    continue;
+                }
                 if self.rx.len() >= 4 + len {
                     let frame: Vec<u8> = self.rx.iter().skip(4).take(len).copied().collect();
                     self.rx.drain(..4 + len);
+                    self.incomplete_since = None;
                     return Ok(Some(frame));
                 }
-                if self.rx.len() > 4 && self.resync_to_chain() {
-                    popped += 1;
-                    continue;
+                // Plausible but incomplete length prefix: never scan interior offsets
+                // of a partial valid frame. Only consider the frame immediately after
+                // this 4-byte header, and only after a full quiet window with no new bytes.
+                let since = self
+                    .incomplete_since
+                    .get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= INCOMPLETE_RESYNC_QUIET {
+                    if self.resync_after_incomplete_prefix() {
+                        self.incomplete_since = None;
+                        continue;
+                    }
+                    self.incomplete_since = Some(std::time::Instant::now());
                 }
                 break;
             }
@@ -173,6 +205,7 @@ impl<S: SerialIo> Transport for SerialTransport<S> {
                 }
                 Ok(n) if n <= chunk.len() => {
                     self.rx.extend(&chunk[..n]);
+                    self.incomplete_since = None;
                     tokio::task::yield_now().await;
                 }
                 Ok(n) => {
@@ -752,5 +785,70 @@ mod wave5_serial_tests {
                 .unwrap();
             assert_eq!(got, vec![b'a' + i; 6]);
         }
+    }
+}
+
+#[cfg(test)]
+mod wave9_serial_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn partial_legit_frame_with_interior_chain_or_zero_tail_not_torn() {
+        // H1: 200-byte payload frame whose interior contains a self-consistent chain
+        // only if buffer ends at exactly 50 bytes.
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        let mut frame = vec![0xAAu8; 200];
+        frame[16..20].copy_from_slice(&26u32.to_le_bytes()); // wire[20..24] = 26
+        let mut wire = Vec::from(200u32.to_le_bytes());
+        wire.extend_from_slice(&frame);
+        modem_a.write_all(&wire[..50]).unwrap();
+        let early = tokio::time::timeout(std::time::Duration::from_millis(220), sb.recv()).await;
+        assert!(
+            early.is_err(),
+            "must never emit phantom interior frame from partial legitimate frame, got {early:?}"
+        );
+        modem_a.write_all(&wire[50..]).unwrap();
+        let full = tokio::time::timeout(std::time::Duration::from_millis(1_000), sb.recv())
+            .await
+            .expect("full frame delivered after remainder arrives")
+            .unwrap()
+            .unwrap();
+        assert_eq!(full, frame);
+
+        // H2: zero-padded payload tail must never emit 0-length phantom frames.
+        let (mut modem_c, modem_d) = fake_modem_pair();
+        let mut sd = SerialTransport::new(modem_d, "d", 256);
+        let zeros = vec![0u8; 180];
+        let mut zwire = Vec::from(180u32.to_le_bytes());
+        zwire.extend_from_slice(&zeros);
+        modem_c.write_all(&zwire[..60]).unwrap();
+        let early_z = tokio::time::timeout(std::time::Duration::from_millis(220), sd.recv()).await;
+        assert!(
+            early_z.is_err(),
+            "zero tail partial must not emit phantom, got {early_z:?}"
+        );
+        modem_c.write_all(&zwire[60..]).unwrap();
+        let full_z = tokio::time::timeout(std::time::Duration::from_millis(1_000), sd.recv())
+            .await
+            .expect("full zero frame delivered")
+            .unwrap()
+            .unwrap();
+        assert_eq!(full_z, zeros);
+    }
+
+    #[tokio::test]
+    async fn bogus_prefix_recovery_still_works_after_quiet_window() {
+        let (mut modem_a, modem_b) = fake_modem_pair();
+        modem_a.write_all(&214u32.to_le_bytes()).unwrap();
+        let mut sa = SerialTransport::new(modem_a, "a", 256);
+        let mut sb = SerialTransport::new(modem_b, "b", 256);
+        sa.send(b"ok-frame").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_millis(700), sb.recv())
+            .await
+            .expect("bogus prefix resyncs within 700ms")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"ok-frame");
     }
 }
