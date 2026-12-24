@@ -752,19 +752,28 @@ async fn open_send_transport(cfg: &Config, which: &str) -> Result<TransportKind>
     open_transport_inner(cfg, which, true).await
 }
 
-fn resolve_transport_name(cfg: &Config, requested: Option<&str>) -> String {
+fn resolve_transport_name(cfg: &Config, requested: Option<&str>) -> Result<String> {
     if let Some(r) = requested {
-        return r.to_string();
+        return Ok(r.to_string());
     }
-    if cfg.transports.contains_key("loopback") {
-        return "loopback".to_string();
+    if cfg.transports.contains_key("loopback") || cfg.transports.is_empty() {
+        return Ok("loopback".to_string());
     }
     if cfg.transports.len() == 1 {
         if let Some(k) = cfg.transports.keys().next() {
-            return k.clone();
+            return Ok(k.clone());
         }
     }
-    "loopback".to_string()
+    let mut keys: Vec<&String> = cfg.transports.keys().collect();
+    keys.sort();
+    let list = keys
+        .iter()
+        .map(|s| s.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!(
+        "multiple non-loopback transports configured ({list}); pass --transport <name> to select one (or explicit --transport loopback for in-process loopback)"
+    )
 }
 
 async fn open_transport_inner(
@@ -939,7 +948,7 @@ async fn cmd_send_text(
     let cfg = load_config_or_default(cli)?;
     validate_cfg_or_bail(&cfg)?;
     require_transmission(&cfg)?;
-    let transport_name = resolve_transport_name(&cfg, transport_arg);
+    let transport_name = resolve_transport_name(&cfg, transport_arg)?;
     let transport_name = transport_name.as_str();
     let text = msg.join(" ");
     let mut t = open_send_transport(&cfg, transport_name).await?;
@@ -976,7 +985,7 @@ async fn cmd_send_seed(
 ) -> Result<()> {
     let cfg = load_config_or_default(cli)?;
     validate_cfg_or_bail(&cfg)?;
-    let resolved_transport = resolve_transport_name(&cfg, transport_arg);
+    let resolved_transport = resolve_transport_name(&cfg, transport_arg)?;
     let transport_name = resolved_transport.as_str();
     require_transmission(&cfg)?;
     let seed = parse_seed_arg(seed_str)?;
@@ -1013,7 +1022,7 @@ async fn cmd_send_seed(
 async fn cmd_listen(cli: &Cli, transport_arg: Option<&str>, once: bool) -> Result<()> {
     let cfg = load_config_or_default(cli)?;
     validate_cfg_or_bail(&cfg)?;
-    let transport_name = resolve_transport_name(&cfg, transport_arg);
+    let transport_name = resolve_transport_name(&cfg, transport_arg)?;
     let transport_name = transport_name.as_str();
     let mut t = open_transport(&cfg, transport_name).await?;
     let mut node = load_node(&cfg, cli.dir.as_deref())?;
@@ -1034,10 +1043,12 @@ async fn cmd_listen(cli: &Cli, transport_arg: Option<&str>, once: bool) -> Resul
     }
 
     // AI adapter (disabled by default).
+    let ai_cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut ai: Option<telegnosis_ai::StdioAiAdapter> = None;
     if cfg.ai.enabled {
         if let Some(program) = &cfg.ai.program {
-            let mut adapter = telegnosis_ai::StdioAiAdapter::new(program, cfg.ai.args.clone());
+            let mut adapter = telegnosis_ai::StdioAiAdapter::new(program, cfg.ai.args.clone())
+                .with_cancel_flag(ai_cancel_flag.clone());
             if let Some(ms) = cfg.ai.timeout_ms {
                 adapter = adapter.with_timeout(std::time::Duration::from_millis(ms));
             }
@@ -1189,6 +1200,12 @@ async fn cmd_listen(cli: &Cli, transport_arg: Option<&str>, once: bool) -> Resul
                     ai_rx = Some(rx);
                 }
             }
+        }
+    }
+    if ai_rx.is_some() {
+        ai_cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(mut rx) = ai_rx.take() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut rx).await;
         }
     }
     if let Err(e) = node.release_owned_claims() {
@@ -1522,9 +1539,9 @@ async fn cmd_self_test() -> Result<()> {
 
     let c = synthesize_weights(&seed, &Grid::new(SamplerKind::RuleOfThirds, 1));
     check!(
-        "digest independence",
-        c.digest == synthesize_weights(&seed, &Grid::new(SamplerKind::RuleOfThirds, 1)).digest,
-        "rule-of-thirds digest stable"
+        "digest varies by sampler",
+        a.digest != c.digest,
+        "different samplers yield distinct digests for same seed"
     );
 
     let id = Identity::generate();
@@ -1566,12 +1583,14 @@ async fn cmd_self_test() -> Result<()> {
         "sender/receiver agree on seed"
     );
 
-    let loopback_ok = {
+    let loopback_ok = async {
         let (mut a, mut b) = loopback_pair("self-test", "self-test");
-        a.send(b"ping").await.unwrap();
-        let frame = b.recv().await.unwrap().unwrap();
-        frame == b"ping"
-    };
+        if a.send(b"ping").await.is_err() {
+            return false;
+        }
+        matches!(b.recv().await, Ok(Some(ref f)) if f == b"ping")
+    }
+    .await;
     check!("loopback transport", loopback_ok, "frame delivered");
 
     let mut wire_bad = msg.to_wire_bytes();
@@ -1588,6 +1607,13 @@ async fn cmd_self_test() -> Result<()> {
         bail!("self-test failed");
     }
     Ok(())
+}
+
+async fn demo_transport_recv(tr: &mut telegnosis_transport::LoopbackTransport) -> Result<Vec<u8>> {
+    let got = tokio::time::timeout(std::time::Duration::from_secs(5), tr.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("demo transport recv timed out"))??;
+    got.ok_or_else(|| anyhow::anyhow!("demo transport closed unexpectedly"))
 }
 
 async fn cmd_simulate_demo() -> Result<()> {
@@ -1629,7 +1655,7 @@ async fn cmd_simulate_demo() -> Result<()> {
         text_outcome.sent_copies
     );
 
-    let received = tr_b.recv().await.unwrap().unwrap();
+    let received = demo_transport_recv(&mut tr_b).await?;
     let (header, payload) = validate_received(&received, now_ms(), None)?;
     let text = parse_text(&payload)?;
     tprintln!(
@@ -1657,7 +1683,7 @@ async fn cmd_simulate_demo() -> Result<()> {
         sent_seed.sent_copies
     );
 
-    let received_seed = tr_b.recv().await.unwrap().unwrap();
+    let received_seed = demo_transport_recv(&mut tr_b).await?;
     let (header2, payload2) = validate_received(&received_seed, now_ms(), None)?;
     let ann = parse_seed_announcement(&payload2)?;
     let seed_b = ann.seed;
@@ -1696,8 +1722,8 @@ async fn cmd_simulate_demo() -> Result<()> {
         now_ms(),
     )?
     .to_wire_bytes();
-    tr_b.send(&ack_wire).await.unwrap();
-    let received_ack = tr_a.recv().await.unwrap().unwrap();
+    tr_b.send(&ack_wire).await?;
+    let received_ack = demo_transport_recv(&mut tr_a).await?;
     let (h3, p3) = validate_received(&received_ack, now_ms(), None)?;
     let (acked_id, status) = parse_ack(&p3)?;
     tprintln!(
@@ -1731,7 +1757,7 @@ async fn cmd_simulate_demo() -> Result<()> {
             now_ms(),
         )?;
         let wire = msg.to_wire_bytes();
-        la.send(&wire).await.unwrap();
+        la.send(&wire).await?;
         let mut got = false;
         for _ in 0..30 {
             if let Ok(Ok(Some(f))) =
@@ -1769,7 +1795,11 @@ fn render_transport_label(cfg: &Config, key: &str) -> &'static str {
         .transports
         .get(key)
         .map(|t| t.kind.as_str())
-        .unwrap_or("unknown");
+        .unwrap_or(if key == "loopback" {
+            "loopback"
+        } else {
+            "unknown"
+        });
     match kind {
         "loopback" => "loopback (in-process)",
         "lossy" => "lossy (simulated)",

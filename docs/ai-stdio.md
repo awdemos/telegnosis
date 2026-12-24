@@ -10,8 +10,12 @@ is an interpreter) and `ai.timeout_ms` (integer in `10..=120000` ms; default 100
 Unknown fields anywhere in config JSON are rejected (`deny_unknown_fields`).
 Stderr is redirected to `/dev/null` so verbose stderr logging cannot deadlock the child.
 On Unix the adapter runs the child in its own process group and communicates over
-non-blocking pipes with an absolute deadline. On timeout or protocol error the process
-group is killed (`SIGKILL`) and the direct child reaped before returning an error.
+non-blocking pipes with an absolute deadline. On timeout, cancellation (e.g.
+listener SIGINT), or protocol error the process group is killed (`SIGKILL`) and the direct child reaped before returning an error.
+Only the direct child's process group is managed: AI programs must not call `setsid`
+or daemonize grandchildren, because a `setsid` escapee creates a separate session
+group and cannot be reached by process-group kill (such escapees cannot hang the
+adapter or leak threads, but cleaning them up is the operator's responsibility).
 
 ## Request (one JSON line on child stdin, terminated by `\n`, then stdin closed)
 

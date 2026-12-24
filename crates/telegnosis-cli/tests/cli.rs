@@ -2360,3 +2360,283 @@ fn serial_max_partial_age_config_validation() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn send_without_transport_on_multi_non_loopback_config_errors_and_loopback_label_clean() {
+    use std::time::{Duration, Instant};
+
+    let base = tmp_dir("multi-transport-guard");
+    std::fs::create_dir_all(&base).unwrap();
+    let rx_a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx_b = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx_a.set_nonblocking(true).unwrap();
+    rx_b.set_nonblocking(true).unwrap();
+
+    let mut ports = Vec::new();
+    for _ in 0..4 {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        ports.push(s.local_addr().unwrap().port());
+        drop(s);
+    }
+    let cfg_path = base.join("two-udp.json");
+    let dir_node = base.join("node");
+    let v = serde_json::json!({
+        "version": 1,
+        "dir": dir_node.to_string_lossy(),
+        "transmission": {"allow_send": true, "rate_limit_per_minute": 100},
+        "transports": {
+            "u1": {"kind": "udp", "local": format!("127.0.0.1:{}", ports[0]), "peer": rx_a.local_addr().unwrap().to_string(), "mtu": 256},
+            "u2": {"kind": "udp", "local": format!("127.0.0.1:{}", ports[1]), "peer": rx_b.local_addr().unwrap().to_string(), "mtu": 256}
+        },
+        "ai": {"enabled": false}
+    });
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let cfg_s = cfg_path.to_string_lossy().to_string();
+    assert!(bin()
+        .args(["--config", &cfg_s, "init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let to_pk = hex::encode(telegnosis_protocol::Identity::generate().public);
+
+    let send = bin()
+        .args([
+            "--config",
+            &cfg_s,
+            "send-text",
+            "--to",
+            &to_pk,
+            "must not blackhole",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !send.status.success(),
+        "multi-transport send without --transport must fail"
+    );
+    assert!(String::from_utf8_lossy(&send.stderr).contains("--transport"));
+
+    std::thread::sleep(Duration::from_millis(100));
+    let mut buf = [0u8; 2048];
+    assert!(
+        rx_a.recv_from(&mut buf).is_err(),
+        "u1 peer must receive nothing"
+    );
+    assert!(
+        rx_b.recv_from(&mut buf).is_err(),
+        "u2 peer must receive nothing"
+    );
+
+    let outbox = bin()
+        .args(["--config", &cfg_s, "outbox", "list"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&outbox.stdout).contains("(outbox empty)"));
+
+    let mut bare_listen = bin()
+        .args(["--config", &cfg_s, "listen"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let dl = Instant::now() + Duration::from_secs(3);
+    let mut exited_early = false;
+    while Instant::now() < dl {
+        if let Some(st) = bare_listen.try_wait().unwrap() {
+            assert!(!st.success());
+            exited_early = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !exited_early {
+        let _ = bare_listen.kill();
+    }
+    assert!(
+        exited_early,
+        "bare listen on multi-UDP config must error rather than unconnected loopback"
+    );
+    let _ = bare_listen.wait();
+
+    // Explicit loopback still works and prints clean loopback label (not unknown kind).
+    let lb_send = bin()
+        .args([
+            "--config",
+            &cfg_s,
+            "send-text",
+            "--to",
+            &to_pk,
+            "local",
+            "--transport",
+            "loopback",
+        ])
+        .output()
+        .unwrap();
+    assert!(lb_send.status.success());
+    assert!(String::from_utf8_lossy(&lb_send.stdout).contains("transport: loopback (in-process)"));
+
+    // No-config loopback listen label check.
+    let out_file = std::fs::File::create(base.join("lb.log")).unwrap();
+    let mut lb_listen = bin()
+        .current_dir(&base)
+        .env("HOME", base.join("home"))
+        .args(["--dir", "lbnode", "init"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(lb_listen.wait().unwrap().success());
+    let mut l = bin()
+        .current_dir(&base)
+        .env("HOME", base.join("home"))
+        .args(["--dir", "lbnode", "listen", "--transport", "loopback"])
+        .stdout(std::process::Stdio::from(out_file))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", &l.id().to_string()])
+        .status();
+    let _ = l.wait();
+    let log = std::fs::read_to_string(base.join("lb.log")).unwrap();
+    assert!(log.contains("loopback (in-process)"), "label log: {log}");
+    assert!(!log.contains("unknown transport kind"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn listen_sigint_kills_and_reaps_inflight_ai_direct_child() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    fn pids_matching(token: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if name == std::process::id().to_string() {
+                    continue;
+                }
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                if let Ok(cmd) = std::fs::read_to_string(e.path().join("cmdline")) {
+                    if cmd.contains(token) {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    let base = tmp_dir("sigint-ai-reap");
+    let dir_b = base.join("b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b_local = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let cfg_b_path = write_udp_config(&dir_b, &b_local, "127.0.0.1:9", false);
+    let script_path = base.join("sigint_long_ai.sh");
+    std::fs::write(
+        &script_path,
+        "#!/bin/sh
+read line; sleep 30
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script_s = script_path.to_string_lossy().to_string();
+
+    let mut cfg_v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_b_path).unwrap()).unwrap();
+    cfg_v["ai"] = serde_json::json!({
+        "enabled": true, "program": script_s, "timeout_ms": 25000, "allow_transmission": false
+    });
+    std::fs::write(&cfg_b_path, serde_json::to_vec(&cfg_v).unwrap()).unwrap();
+    init_node_in(&cfg_b_path);
+    let pk_b: [u8; 32] = hex::decode(
+        std::fs::read_to_string(dir_b.join("node/identity.public"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+
+    let out_file = std::fs::File::create(base.join("out.log")).unwrap();
+    let mut listener = bin()
+        .args([
+            "--config",
+            &cfg_b_path,
+            "listen",
+            "--transport",
+            "satellite",
+        ])
+        .stdout(std::process::Stdio::from(out_file))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let wire = telegnosis_protocol::build_message(
+        telegnosis_protocol::MessageType::Text,
+        telegnosis_protocol::build_text_payload("start slow ai"),
+        &telegnosis_protocol::Identity::generate(),
+        Some(pk_b),
+        0,
+        60_000,
+        1,
+        telegnosis_protocol::now_ms(),
+    )
+    .unwrap()
+    .to_wire_bytes();
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.send_to(&wire, b_local.parse::<std::net::SocketAddr>().unwrap())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = pids_matching(&script_s);
+
+    let _ = std::process::Command::new("kill")
+        .args(["-INT", &listener.id().to_string()])
+        .status();
+    let dl = Instant::now() + Duration::from_secs(3);
+    let mut exited_ok = false;
+    while Instant::now() < dl {
+        if let Some(st) = listener.try_wait().unwrap() {
+            exited_ok = st.success();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !exited_ok {
+        let _ = listener.kill();
+    }
+    let _ = listener.wait();
+    std::thread::sleep(Duration::from_millis(150));
+    let after = pids_matching(&script_s);
+    for pid in &after {
+        // Best-effort cleanup of any leaked test process before failing.
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        !before.is_empty(),
+        "AI script process should be running before SIGINT"
+    );
+    assert!(
+        exited_ok,
+        "listener must exit 0 within 3s on SIGINT during AI call"
+    );
+    assert!(
+        after.is_empty(),
+        "in-flight AI child must be killed/reaped on SIGINT, remaining: {after:?}"
+    );
+}

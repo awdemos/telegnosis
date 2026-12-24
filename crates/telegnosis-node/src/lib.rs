@@ -1404,7 +1404,7 @@ impl Node {
                 MessageType::Beacon | MessageType::Capability
             ) {
                 if let Some(p) = node.peers.iter_mut().find(|p| p.public_key == sender) {
-                    p.beacon_count += 1;
+                    p.beacon_count = p.beacon_count.saturating_add(1);
                 }
             }
             node.inbox.push(InboxEntry {
