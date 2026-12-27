@@ -1,9 +1,9 @@
 # Telegnosis Link
 
 <!-- product-intro-video -->
-<a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-intro.mp4"><img src="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-preview.gif" alt="Telegnosis Link intro video preview (click for full video with sound)" width="100%"></a>
+<a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-intro.mp4?v=3"><img src="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-preview.gif?v=3" alt="Telegnosis Link intro video preview (click for full video with sound)" width="100%"></a>
 
-<p align="center"><a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-intro.mp4">Watch or download the intro video with sound (MP4)</a> | <a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-poster.jpg">Poster image</a></p>
+<p align="center"><a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-intro.mp4?v=3">Watch or download the intro video with sound (MP4)</a> | <a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-poster.jpg?v=3">Poster image</a></p>
 <!-- /product-intro-video -->
 
 
