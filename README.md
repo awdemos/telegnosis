@@ -1,12 +1,5 @@
 # Telegnosis Link
 
-<!-- product-intro-video -->
-<a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-intro.mp4?v=3"><img src="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-preview.gif?v=3" alt="Telegnosis Link intro video preview (click for full video with sound)" width="100%"></a>
-
-<p align="center"><a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-intro.mp4?v=3">Watch or download the intro video with sound (MP4)</a> | <a href="https://github.com/awdemos/telegnosis/releases/download/intro-video/awdemos-telegnosis-poster.jpg?v=3">Poster image</a></p>
-<!-- /product-intro-video -->
-
-
 Telegnosis Link is an offline-first, delay-tolerant data link for exchanging small signed messages and Fractal Neural Synthesis (FNS) model seeds over satellite terminals, radio, and serial modems. It moves signed, optionally encrypted frames across high-latency and lossy paths using UDP or serial interfaces; the connected equipment handles physical modulation and transmission. It does not do modulation, and it does not bypass licensing or interference rules.
 
 Two names appear in this project. **Telegnosis Protocol** is the wire format, described in [docs/protocol.md](docs/protocol.md). **Telegnosis Link** is this workspace and the `telegnosis` command it builds.
