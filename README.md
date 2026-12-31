@@ -1,5 +1,7 @@
 # Telegnosis Link
 
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/awdemos)
+
 Telegnosis Link is an offline-first, delay-tolerant data link for exchanging small signed messages and Fractal Neural Synthesis (FNS) model seeds over satellite terminals, radio, and serial modems. It moves signed, optionally encrypted frames across high-latency and lossy paths using UDP or serial interfaces; the connected equipment handles physical modulation and transmission. It does not do modulation, and it does not bypass licensing or interference rules.
 
 Two names appear in this project. **Telegnosis Protocol** is the wire format, described in [docs/protocol.md](docs/protocol.md). **Telegnosis Link** is this workspace and the `telegnosis` command it builds.
